@@ -2,7 +2,7 @@
 
 **Swapping and providing liquidity on Tradecraft V7 pools.**
 
-A developer's reference for wallet providers and other partners that send orders to Tradecraft V7 pools. This guide is version 1.0.0 and is for the `tradecraft-amm-order-v2` package, version 2.1.0. For questions, contact us by email at [info@tradecraft.fi](mailto:info@tradecraft.fi).
+A developer's reference for wallet providers and other partners that send orders to Tradecraft V7 pools. This guide is version 1.1.0 and is for the `tradecraft-amm-order-v2` package, version 2.2.0. For questions, contact us by email at [info@tradecraft.fi](mailto:info@tradecraft.fi).
 
 ---
 
@@ -21,7 +21,8 @@ A developer's reference for wallet providers and other partners that send orders
 11. [Funding from standing allocations](#11-funding-from-standing-allocations)
 12. [Withdraw allocation funding](#12-withdraw-allocation-funding)
 13. [Monitor orders](#13-monitor-orders)
-14. [Type reference](#14-type-reference)
+14. [Delegated trading authorization](#14-delegated-trading-authorization)
+15. [Type reference](#15-type-reference)
 
 ---
 
@@ -32,7 +33,7 @@ A V7 pool is a concentrated-liquidity pool on the Canton Network, written in [Da
 You work with these templates. Funding uses the token-standard `Holding`, `TransferInstruction`, and `Allocation` interfaces.
 
 **`Factory`** : one per pool\
-The entry point of a pool. You exercise its choices to create orders and to create and fund standing allocations. All its choices are nonconsuming. The venue and the vault sign the factory, and it has no observers, so you submit with its disclosure (section 4).
+The entry point of a pool. You exercise its choices to create orders and to create funded or empty standing allocations. All its choices are nonconsuming. The venue and the vault sign the factory, and it has no observers, so you submit with its disclosure (section 4).
 
 **`Order`** : one per request\
 One requested operation: a swap, a liquidity deposit, a liquidity withdrawal, or a fee collection. The actor (your user) and the vault sign it, and the venue observes it. No tokens move when you create an order. The venue executes the open orders of each pool in batches.
@@ -44,7 +45,7 @@ The record of a finished order: its outcome and the amounts that moved. The vaul
 The record that a position owner and the destination party receive when a pool's recovery authority moves the owner's positions out of the pool (section 9.4).
 
 **`Allocation`** ([token standard V2, committed](https://github.com/canton-foundation/cips/blob/main/cip-0112/cip-0112.md#416-committed-allocations-for-prefunded-trading-and-iterated-settlement)) : per actor, per pool, per instrument\
-A standing allocation locks the actor's tokens for settlement by the venue. Orders can settle from it trade after trade. Each settlement archives the allocation contract and creates it again with the new funding, so track allocations by their metadata, not by contract ID (section 10).
+A standing allocation locks the actor's tokens for settlement by the venue. The venue can use the funds for more than one order. Settlement can replace the allocation with a successor that has a new contract ID. Use metadata to identify the allocations (section 10). Add their funding amounts to calculate the total.
 
 **`WithdrawalRequest`** : per actor, per pool, per instrument\
 The actor's request to release standing allocation funding to the wallet. The venue fulfills or rejects it (section 12).
@@ -60,14 +61,16 @@ The actor's request to release standing allocation funding to the wallet. The ve
 ## 2. The package
 
 - Package name - `tradecraft-amm-order-v2`
-- Version - `2.1.0`
+- Version - `2.2.0`
 - Daml SDK - `3.5.1`, LF target `2.3`
 - Modules:
   - [`TC.Public.Order`](src/TC/Public/Order.daml) - the `Factory`, `Order`, and `Result` templates
   - [`TC.Public.Order.Types`](src/TC/Public/Order/Types.daml) - order specifications, funding types, and outcomes
   - [`TC.Public.Order.Recovery`](src/TC/Public/Order/Recovery.daml) - the `RecoveryReceipt` template
-  - [`TC.Public.Order.Allocation`](src/TC/Public/Order/Allocation.daml) - standing allocation checks and funding
+  - [`TC.Public.Order.Allocation`](src/TC/Public/Order/Allocation.daml) - standing allocation checks and creation
   - [`TC.Public.Order.Withdrawal`](src/TC/Public/Order/Withdrawal.daml) - the `WithdrawalRequest` template
+  - [`TC.Public.Twap`](src/TC/Public/Twap.daml) - the `Spec` type, `Order` template, and funded `Factory`
+  - [`TC.Public.TradeAuthorization`](src/TC/Public/TradeAuthorization.daml) - the `TradeAuthorization` and `TradeAuthorizationProposal` templates
 - Dependencies - the Splice Token Standard 0.8.1 release bundle. [`daml.yaml`](daml.yaml) reads these DARs from `../dars/`:
   - `splice-api-token-metadata-v1-1.0.0.dar`
   - `splice-api-token-holding-v1-1.0.0.dar`
@@ -79,23 +82,6 @@ The actor's request to release standing allocation funding to the wallet. The ve
 - License - see [`LICENSE`](LICENSE)
 
 The package does not depend on the Tradecraft core package. It is the only Tradecraft package that your participant needs: for swaps, for liquidity, and for recovery receipts.
-
-### The built DAR
-
-The built package is attached to the [v2.1.0 release](https://github.com/tradecraftfi/tradecraft-amm-order-v2/releases/tag/2.1.0) as [`tradecraft-amm-order-v2-2.1.0.dar`](https://github.com/tradecraftfi/tradecraft-amm-order-v2/releases/download/v2.1.0/tradecraft-amm-order-v2-2.1.0.dar). It was made with Daml SDK 3.5.1. It contains the package and all of its dependencies, so you upload only this file.
-
-- Package ID - `00e7b3e8adb051dd4e79f86b87c55d2d6126d13f463a0f9b86ba2dcd5ad12350`
-- SHA-256 - `de29c0c75de149b4133c332ad4bebefb766d2a4ec1f64c9555dab4c899678e6a`
-
-Download the file and check it before you upload it:
-
-```shell
-curl -LO https://github.com/tradecraftfi/tradecraft-amm-order-v2/releases/download/v2.1.0/tradecraft-amm-order-v2-2.1.0.dar
-shasum -a 256 tradecraft-amm-order-v2-2.1.0.dar
-unzip -l tradecraft-amm-order-v2-2.1.0.dar | grep -o '/tradecraft-amm-order-v2-2.1.0-[0-9a-f]*\.dalf'
-```
-
-The name of the main `.dalf` file contains the package ID. After you upload the DAR, check that the package ID on your participant is the same.
 
 ## 3. Network reference
 
@@ -283,6 +269,130 @@ OrderSpec with
 - The expiry, if set, has not passed. An expiry equal to the current time is accepted.
 - A tick range has `lower < upper`, is within `-230270` to `230270`, and both bounds are multiples of the pool's `tickSpacing`.
 - The operation-specific checks of sections 6 and 9.
+
+### Compact and cross-pool order creation
+
+Use `Factory_CreateOrdersV2` to send a compact order plan. Pass `actor`
+and `plan : [OrderSubPlan]`. Each sub-plan contains full `Orders [OrderSpec]`
+or compact `Swaps SwapPlan`.
+
+A `SwapPlan` shares direction, price limit, funding, and expiry.
+Its `orders` list contains decimal pairs:
+
+| Direction | Pair |
+|---|---|
+| `SwapInput1`, `SwapInput2` | `(amountIn, minOut)` |
+| `SwapOutput1`, `SwapOutput2` | `(amountOut, maxIn)` |
+
+The suffixes `1` and `2` refer to the factory's pool instruments (`instrument1`
+and `instrument2`). Use another group when shared settings differ.
+
+For multiple pools, create an `OrderRouter` signed by the actor.
+Exercise its reusable `OrderRouter_CreateOrders` choice with `plan : [PoolPlan]`.
+Each pool plan contains `factoryCid` and `plan : [OrderSubPlan]`.
+The router uses its actor for all orders. Each target factory authorizes its
+own orders. Include factory disclosures where the actor lacks read access.
+
+Both choices return `Factory_CreateOrders_Result` in input order. All lists
+and groups must contain orders. Any failure cancels the whole transaction.
+Creation does not reserve funds and does not guarantee execution order.
+
+For the full types, see [`Order.daml`](src/TC/Public/Order.daml) and
+[`Types.daml`](src/TC/Public/Order/Types.daml).
+
+### 5.1 TWAP orders
+
+The seller creates a `TC.Public.Twap.Order` through `TC.Public.Twap.Factory`.
+Creation stores the schedule and signed funding sources. It does not move tokens.
+The venue and vault then authorize funding preparation.
+Preparation must succeed before the first slice can execute.
+
+The factory is per pool and has no observers. Its signatories are `pool.venue` and `pool.vault`. Include its disclosure in the submission. Its nonconsuming choice is controlled by the seller:
+
+```haskell
+template Factory
+  with
+    pool : PoolRef
+  where
+    signatory pool.venue, pool.vault
+
+    nonconsuming choice Factory_CreateOrder : Factory_CreateOrder_Result
+      with
+        actor : Party
+        spec : TC.Public.Twap.Spec
+        funding : Funding
+      controller actor
+
+data Spec = Spec
+  with
+    inputInstrument : InstrumentId
+    total : Decimal
+      -- ^ Amount to sell in the window
+    maxSlice : Decimal
+    repeatEvery : RelTime
+      -- ^ At most one slice is executed in each interval.
+    startAt : Time
+      -- ^ Inclusive
+    endAt : Time
+      -- ^ Exclusive
+    floorPrice : Decimal
+      -- ^ Lowest output for each unit sold, after fees
+
+data Factory_CreateOrder_Result = Factory_CreateOrder_Result
+  with
+    orderCid : ContractId TC.Public.Twap.Order
+```
+
+`Factory_CreateOrder` stores the factory's `pool`, the actor's `funding`, and the schedule from `spec`.
+The new order has `sold = 0.0`, `lastExecutedAt = None`, and `prepared = False`.
+Creation checks the schedule, input instrument, and signed sources.
+It rejects an expired schedule.
+A schedule can start before creation if it has not expired.
+
+Supported funding types are `FundingStanding`, `FundingAllocations`, `FundingHoldings`, and `FundingTransfersToActor`.
+Creation rejects `FundingTransfersToVault`.
+
+**Prepare funding once**
+
+The venue and vault exercise `TC.Public.Twap.Order_PrepareFunding` together.
+They supply the planned debits and token contexts.
+
+```haskell
+choice Order_PrepareFunding : Order_PrepareFunding_Result
+  with
+    plannedDebits : [PlannedDebit]
+    contexts : [InstrumentContext]
+  controller pool.venue, pool.vault
+
+data Order_PrepareFunding_Result = Order_PrepareFunding_Result
+  with
+    orderCid : ContractId TC.Public.Twap.Order
+    funding : TC.Public.Order.Order_PrepareFunding_Result
+```
+
+Each planned debit must use the input instrument and have a positive amount.
+The total debit must equal the order's `total`.
+Debit instruments must be distinct.
+The supplied sources must match the funding sources that the actor signed.
+Preparation rejects direct transfers to the vault.
+
+Supply an actor context for each pool instrument.
+Preparation uses the selected input allocation or creates one.
+It also selects or creates a receiving allocation for the other instrument.
+The result contains the allocation IDs and change holding IDs.
+
+Preparation consumes the pending order and creates a successor with `prepared = True`.
+Use the returned `orderCid` for subsequent choices.
+Preparation rejects an already prepared order or an expired order.
+If preparation fails, the transaction leaves the order and funding sources unchanged.
+
+`Order_ExecuteSlice` rejects an unprepared order.
+Each slice successor keeps `prepared = True`; do not prepare funding again.
+The actor can cancel an order before or after preparation.
+Cancellation does not release allocation funds.
+
+Prepared funds are not reserved for the schedule.
+Another order can use them before a slice executes.
 
 ## 6. Swap orders
 
@@ -556,11 +666,16 @@ A standing allocation is a token-standard V2 `Allocation` that locks the actor's
 
 > **Important:** the owner cannot withdraw a standing allocation directly. Only the venue, the sole executor, can settle or cancel it. Funds leave a standing allocation only through settlement or a cancellation by the venue. To release the funds to the wallet, the actor creates a `WithdrawalRequest` (section 12). Treat standing allocations as working capital, not storage.
 
-> **Note:** keep one allocation per pool and instrument. For each batch, the venue uses at most one allocation per actor and instrument. Create the allocation once, then top it up with `Factory_FundStandingAllocation` (section 10.3).
+> **Note:** you can have more than one standing allocation for the same account, pool, and instrument. Separate allocations let settlements occur in parallel. The venue can move funds between existing allocations for that account, pool, and instrument. This public API does not authorize the venue to create allocations for you or take holdings from your wallet. To add funds, use `Factory_CreateStandingAllocation` (sections 10.2 and 10.3).
 
 ### 10.2 Create a standing allocation
 
-The actor exercises `Factory_CreateStandingAllocation`. For the instrument that the actor sells, pass `initialFunding` and the holdings that fund it. For the instrument that the actor receives, the allocation can start empty: `initialFunding = None` and no holdings.
+The actor exercises `Factory_CreateStandingAllocation`. The choice creates either a funded allocation or an empty allocation:
+
+- **Funded allocation:** Set `initialFunding = Some x`, where `x > 0`. Put the actor's input holding IDs in `inputHoldingCids`.
+- **Empty allocation:** Set `initialFunding = None` and `inputHoldingCids = []`. The allocation can receive funds during settlement.
+
+The actor submits the choice. The choice calls the allocation factory with `actors = [actor]`. The actor does not need a separate venue approval, a funding request, or a target allocation ID.
 
 You need:
 
@@ -618,54 +733,71 @@ data Factory_CreateStandingAllocation_Result = Factory_CreateStandingAllocation_
       -- ^ Change holdings returned to the actor
 ```
 
+**Examples**
+
+A funded allocation that locks 25.0 of `sold` from the actor's holdings:
+
+```haskell
+CreateSettlementAllocationArgs with
+  ammId = pool.ammId
+  instruments = [pool.instrument1, pool.instrument2]
+  venue = pool.venue
+  allocationActor = actor
+  instrument = sold
+  authorizerAccount = authorizerAccount
+  initialFunding = Some 25.0
+  inputHoldingCids = [holding1, holding2]
+  allocationFactoryCid = allocationFactoryCid
+  extraArgs = allocationExtraArgs
+```
+
+An empty allocation that the actor can use to receive settlement outputs. `inputHoldingCids` must be empty when `initialFunding` is `None`:
+
+```haskell
+CreateSettlementAllocationArgs with
+  ammId = pool.ammId
+  instruments = [pool.instrument1, pool.instrument2]
+  venue = pool.venue
+  allocationActor = actor
+  instrument = bought
+  authorizerAccount = authorizerAccount
+  initialFunding = None
+  inputHoldingCids = []
+  allocationFactoryCid = allocationFactoryCid
+  extraArgs = allocationExtraArgs
+```
+
 ### 10.3 Top up a standing allocation
 
-`Factory_FundStandingAllocation` adds funds to a live allocation from the actor's holdings in one atomic transaction. The choice locks the holdings in a new source allocation, then merges the source into the target with one settlement. It returns the target's successor.
+To add funds, submit `Factory_CreateStandingAllocation` (section 10.2).
+Use the same account, pool, and instrument as the existing allocations.
+Set `initialFunding = Some amount` and supply the input holding IDs.
+Do not specify a target allocation.
+The new allocation is a live, committed standing allocation.
 
-You also need the `SettlementFactory` contract and its choice context for the instrument's admin. The same registry serves them at `POST /registry/allocation/v2/settlement-factory`. The request has the same shape as the allocation-factory call: the body wraps the `SettlementFactory_SettleBatch` choice arguments. The response's `factoryId` and `choiceContext` give `settlementFactoryCid` and `settlementExtraArgs`.
+The venue may rebalance existing allocations.
+The account, pool, and instrument must be the same for each allocation.
+The venue selects the settlement factory.
+These transfers do not take holdings from the actor's wallet.
+They do not require permission to create new allocations for the actor.
 
-**Choice signature**
+A top-up increases the total funding for the account, pool, and instrument.
+It does not reserve a target allocation or require a merge.
+The venue can keep the new allocation separate.
 
-```haskell
-nonconsuming choice Factory_FundStandingAllocation : Factory_FundStandingAllocation_Result
-  with
-    args : FundSettlementAllocationArgs
-  controller args.allocationActor
+Settlement can replace an allocation with a successor or close it.
+A successor has a new contract ID.
+Use metadata to identify the live allocations (sections 10.1 and 13).
+Add their funding amounts to calculate the total.
+Create empty allocations with `initialFunding = None` and `inputHoldingCids = []` when more receiving allocations are necessary.
 
-data FundSettlementAllocationArgs = FundSettlementAllocationArgs
-  with
-    ammId : Text
-    instruments : [InstrumentId]
-      -- ^ [instrument1, instrument2] of the pool, in this order
-    venue : Party
-    userAccount : HoldingV2.Account
-      -- ^ Must be the target allocation's authorizer account
-    allocationCid : ContractId AllocationV2.Allocation
-      -- ^ The live standing allocation to top up
-    allocationActor : Party
-      -- ^ The allocation owner; the choice controller
-    instrument : InstrumentId
-      -- ^ The allocation's instrument
-    additionalFunding : Decimal
-      -- ^ Must be positive
-    inputHoldingCids : [ContractId HoldingV2.Holding]
-      -- ^ The actor's V2 holdings that supply the additional funds
-    allocationFactoryCid : ContractId AllocationInstructionV2.AllocationFactory
-    allocationExtraArgs : ExtraArgs
-    settlementFactoryCid : ContractId AllocationV2.SettlementFactory
-      -- ^ Settlement factory of the instrument's admin
-    settlementExtraArgs : ExtraArgs
-```
+**Deprecated choice**
 
-**Result type**
+`Factory_FundStandingAllocation` is deprecated and always fails.
+Use `Factory_CreateStandingAllocation`.
+The package keeps the deprecated choice signature for compatibility with 2.1.0.
 
-```haskell
-data Factory_FundStandingAllocation_Result = Factory_FundStandingAllocation_Result
-  with
-    allocationCid : ContractId AllocationV2.Allocation
-      -- ^ The surviving allocation. The settlement archives the topped-up one.
-    changeHoldingCids : [ContractId HoldingV2.Holding]
-```
+To release allocation funds, create a `WithdrawalRequest` (section 12).
 
 ## 11. Funding from standing allocations
 
@@ -684,10 +816,10 @@ To move funds from an allocation to the wallet, use a `WithdrawalRequest` (secti
 
 ### 11.2 Notes
 
-- With `FundingAllocations`, when the venue already uses one of the actor's allocations for the input instrument in the batch, the order must name that allocation. Keep one allocation per pool and instrument (section 10.1) to avoid this conflict.
+- With `FundingAllocations`, specify the allocation for the order. A batch uses at most one allocation for each actor and instrument. If the batch already uses an allocation for that actor and instrument, the order must specify the same allocation. Use `FundingStanding` to let the venue select the allocation.
 - Withdrawal and collection orders (section 9) must use `FundingStanding`.
 - With `FundingAllocations`, the venue skips a named allocation that is not valid or does not cover the debit. If none is usable, the order completes as rejected.
-- Each settlement and top-up archives an allocation and creates its successor with a new contract ID. An order that names an allocation can use it only until that allocation next settles. If the venue reads a named allocation that is already archived, the venue's batch fails, and the venue then completes the order as rejected. For orders that wait, `FundingStanding` avoids this problem.
+- Each settlement, merge, or rebalance archives an allocation and creates its successor with a new contract ID. An order that names an allocation can use it only until that allocation next settles. If the venue reads a named allocation that is already archived, the venue's batch fails, and the venue then completes the order as rejected. For orders that wait, `FundingStanding` avoids this problem.
 
 ### 11.3 Deferred settlement
 
@@ -760,16 +892,78 @@ Query the participant's active contracts for your actor. When an order disappear
 
 - An order is finished when it is archived. `Order_Complete` means that the venue finished it. `Order_Cancel` and `Order_Expire` mean that the actor finished it.
 - Change, refund, and holdings-swap output go to the actor's wallet as unlocked holdings.
-- Every settlement and every top-up archives the standing allocation and creates it again with the new funding. Track allocations by their metadata (`tradecraft.fi/amm-id`, `tradecraft.fi/instrument-id`) and settlement ID (`tc-settlement`), not by contract ID.
-- The actor signs the order, so the actor's transaction stream also shows the venue's execution choices on it (section 14).
+- Settlement can replace or close an allocation. Identify live allocations by metadata (`tradecraft.fi/amm-id`, `tradecraft.fi/instrument-id`) and settlement ID (`tc-settlement`). Add their funding amounts to calculate the total for the account, pool, and instrument. Do not use one contract ID to identify all the funding.
+- The actor signs the order, so the actor's transaction stream also shows the venue's execution choices on it (section 15).
 
-## 14. Type reference
+## 14. Delegated trading authorization
+
+Submit swap intents through the API. Use `TradeAuthorization` to give a signing key permission to trade. Supply its public key. In this section, "you" means the `actor`.
+
+This authorization does not permit withdrawals. Swap outputs stay in your standing allocations.
+
+### Authorization fields
+
+`TradeAuthorization` is in `TC.Public.TradeAuthorization`. You and the venue are its signatories.
+
+- `actor`: your party.
+- `venue`: the venue that can execute the trades.
+- `authorizationUuid`: a new random UUID that identifies this authorization.
+- `scheme`: the signing scheme. The only supported value is `SLHDSASHA2_192s`, for SLH-DSA-SHA2-192s ([NIST FIPS 205](https://csrc.nist.gov/pubs/fips/205/final)).
+- `publicKey`: the public key in the format required by `scheme`. For `SLHDSASHA2_192s`, encode the 48 key bytes as 96 lowercase hexadecimal characters.
+- `pools`: the permitted trading pools. Each `PoolRef` must name the same venue.
+- `expiresAt`: the time when the authorization expires.
+
+The contract key is `(venue, authorizationUuid)`. The venue is the key maintainer. The batch uses this key to look up an active authorization.
+
+### Create an authorization
+
+1. Create a `TradeAuthorizationProposal` with the required `authorization` fields. You are its signatory. The venue is its observer.
+2. Ask the venue to exercise `TradeAuthorizationProposal_Accept`.
+
+The choice rejects an expired authorization. It also rejects a key if the lookup finds an active authorization. Otherwise, it creates the authorization. The result record contains its contract ID in `authorizationCid`.
+
+You and the venue must both authorize creation.
+
+### Cancel a proposal or revoke permission
+
+To cancel a proposal before acceptance, exercise `TradeAuthorizationProposal_Cancel`. This choice archives the proposal and returns an empty result record.
+
+To revoke permission, exercise `TradeAuthorization_Revoke`. This choice archives the authorization and returns an empty result record. You do not need the venue's approval.
+
+The default `Archive` choice requires both signatories. Use `TradeAuthorization_Revoke` to revoke permission without the venue.
+
+### Change the key or expiry time
+
+1. Create a new proposal with a new UUID and the required fields.
+2. Revoke the old authorization.
+3. Ask the venue to accept the proposal.
+
+Revocation and creation are separate operations. Creation does not archive an existing authorization. If creation fails, the old authorization remains revoked.
+
+Do not reuse a UUID after revocation.
+
+Revocation and expiry prevent later execution under that authorization. They do not reverse completed trades.
+
+The venue verifies request signatures outside the ledger. It must use the scheme recorded in the authorization. The contract checks the public key's format for that scheme. It does not verify signatures or prove possession of the private key.
+
+## 15. Type reference
 
 **Choices on `Factory`** (actor; nonconsuming; submit with the factory disclosure)
 
 - `Factory_CreateOrders` → `Factory_CreateOrders_Result` (contains `[ContractId Order]`)
-- `Factory_CreateStandingAllocation` → `Factory_CreateStandingAllocation_Result` (contains `ContractId AllocationV2.Allocation` + change holdings)
-- `Factory_FundStandingAllocation` → `Factory_FundStandingAllocation_Result` (contains the surviving allocation + change holdings)
+- `Factory_CreateStandingAllocation` → `Factory_CreateStandingAllocation_Result` (creates a funded or empty standing allocation; contains `ContractId AllocationV2.Allocation` + change holdings)
+- `Factory_FundStandingAllocation` → `Factory_FundStandingAllocation_Result` (deprecated in 2.2.0; always fails)
+
+**Choices on `TC.Public.Twap.Factory`** (actor; nonconsuming; submit with the factory disclosure)
+
+- `Factory_CreateOrder` → `Factory_CreateOrder_Result` (contains the pending TWAP order ID)
+
+**Choices on `TC.Public.Twap.Order`** (consuming)
+
+- `Order_PrepareFunding` → `Order_PrepareFunding_Result` (venue and vault; contains the prepared order ID and funding result)
+- `Order_ExecuteSlice` → `Order_ExecuteSlice_Result` (venue and vault; requires a prepared order)
+- `Order_Cancel` → `()` (actor)
+- `Order_Reject` → `Order_Reject_Result` (venue)
 
 **Choices on `Order`**
 
@@ -786,23 +980,37 @@ Query the participant's active contracts for your actor. When an order disappear
 - `WithdrawalRequest_Reject` → `()` (venue; carries `reason : RejectReason`)
 - `WithdrawalRequest_Fulfill` → `WithdrawalRequest_Fulfill_Result` (venue)
 
+**Choices on `TC.Public.TradeAuthorization`**
+
+- `TradeAuthorization_Revoke` → `TradeAuthorization_Revoke_Result` (actor only, consuming)
+- `TradeAuthorizationProposal_Accept` → `TradeAuthorizationProposal_Accept_Result` (venue)
+- `TradeAuthorizationProposal_Cancel` → `TradeAuthorizationProposal_Cancel_Result` (actor)
+
+`TradeAuthorizationProposal_Accept_Result` contains `authorizationCid : ContractId TradeAuthorization`.
+The revoke and cancel result records have no fields.
+
 **Templates**
 
 - `Factory` (`TC.Public.Order`) : one per pool; signatories `venue` + `vault`; no observers
 - `Order` (`TC.Public.Order`) : pending order; signatories `actor` + `vault`; observer `venue`
 - `Result` (`TC.Public.Order`) : finished order; signatory `vault`; observers `actor` + `venue`
 - `RecoveryReceipt` (`TC.Public.Order.Recovery`) : record of one owner recovery; signatory `vault`; observers `owner`, `destination`, and `venue`; no choices
-- `Allocation` (token standard V2) : standing allocation; archived and created again with new funding at every settlement and top-up
+- `Allocation` (token standard V2) : standing allocation; archived and created again with new funding at every settlement, merge, or rebalance
 - `WithdrawalRequest` (`TC.Public.Order.Withdrawal`) : request to release standing allocation funding; signatory `actor`; observer `venue`
+- `TradeAuthorization` (`TC.Public.TradeAuthorization`): permission to trade with a signing key. Signatories: `actor` and `venue`. Key: `(venue, authorizationUuid)`. Key maintainer: `venue`.
+- `TradeAuthorizationProposal` (`TC.Public.TradeAuthorization`): a request for authorization. Signatory: `actor`. Observer: `venue`.
+- `Factory` (`TC.Public.Twap`) : one per pool; signatories `pool.venue` + `pool.vault`; no observers; creates TWAP orders without moving tokens
+- `Order` (`TC.Public.Twap`) : TWAP schedule and signed funding sources; signatories `actor` + `pool.vault`; observer `pool.venue`
 
 **Data types** (`TC.Public.Order.Types` unless stated)
 
 - `PoolRef` : `venue`, `vault`, `ammId`, `instrument1`, `instrument2`
 - `OrderSpec`, `Input`, `Output` : one order and its limits
+- `Spec` (`TC.Public.Twap`) : TWAP schedule parameters for `Factory_CreateOrder`
 - `TickRange` : `lower` (inclusive), `upper` (exclusive)
 - `PositionSnapshot` : a position's state after a liquidity order
 - `RecoveredPosition` (`TC.Public.Order.Recovery`) : one recovered position in a `RecoveryReceipt`
-- `CreateSettlementAllocationArgs`, `FundSettlementAllocationArgs` (`TC.Public.Order.Allocation`) : arguments of the factory allocation choices
+- `CreateSettlementAllocationArgs`, `FundSettlementAllocationArgs` (`TC.Public.Order.Allocation`) : arguments of the factory allocation choices (`FundSettlementAllocationArgs` is retained for the retired `Factory_FundStandingAllocation` signature)
 - `InstrumentContext`, `PlannedDebit`, `DebitSource` : arguments that the venue supplies to `Order_PrepareFunding`
 - `FundingSource`, `FundingSourceView` : argument and result of `Order_ReadFundingSource`
 
@@ -810,7 +1018,7 @@ Query the participant's active contracts for your actor. When an order disappear
 
 - `Operation` : `OpSwap`, `OpDeposit`, `OpWithdraw`, or `OpCollect`
 - `SwapDirection` : `SwapExactInput` (sell a fixed amount) or `SwapExactOutput` (buy a fixed amount)
-- `Funding` : `FundingHoldings`, `FundingTransfersToVault`, `FundingTransfersToActor`, `FundingStanding`, or `FundingAllocations`
+- `Funding` : `FundingHoldings`, `FundingTransfersToVault`, `FundingTransfersToActor`, `FundingStanding`, or `FundingAllocations` (TWAP factory accepts all except `FundingTransfersToVault`)
 - `Outcome` : `OutcomeCancelled`, `OutcomeRejected reason`, `OutcomePendingSettlement`, or `OutcomeSettled`
 - `RejectReason` : `RejectReason_PendingSettlements`, `RejectReason_InsufficientFunds`, or `RejectReason_OtherReason reason`
 

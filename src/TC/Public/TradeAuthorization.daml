@@ -1,0 +1,124 @@
+-- | Permission to trade with a signing key.
+--
+-- The actor and venue sign the authorization. It lists the permitted pools
+-- and the expiry time. It does not give permission to withdraw funds.
+--
+-- The venue maintains the contract key. The batch uses this key to find an
+-- active authorization without the actor's approval for each trade.
+--
+-- The venue verifies request signatures outside the ledger. This contract
+-- records the signing scheme and checks the public key's format.
+module TC.Public.TradeAuthorization
+  ( TradeAuthorization(..)
+  , SigningScheme(..)
+  , TradeAuthorization_Revoke(..)
+  , TradeAuthorization_Revoke_Result(..)
+  , TradeAuthorizationProposal(..)
+  , TradeAuthorizationProposal_Accept(..)
+  , TradeAuthorizationProposal_Accept_Result(..)
+  , TradeAuthorizationProposal_Cancel(..)
+  , TradeAuthorizationProposal_Cancel_Result(..)
+  ) where
+
+import DA.List (unique)
+import DA.Text qualified as T
+import TC.Public.Order.Types (PoolRef)
+
+-- | The signing schemes accepted by this contract.
+data SigningScheme = SLHDSASHA2_192s
+  deriving (Eq, Show)
+
+-- | The public key and the limits on its use.
+template TradeAuthorization
+  with
+    actor : Party
+    venue : Party
+    authorizationUuid : Text
+    scheme : SigningScheme
+    publicKey : Text
+    -- ^ Public key encoded according to scheme.
+    pools : [PoolRef]
+    -- ^ Pools where this key may authorize trades.
+    expiresAt : Time
+  where
+    signatory actor, venue
+    ensure wellFormedAuthorization this
+    key (venue, authorizationUuid) : (Party, Text)
+    maintainer key._1
+
+    -- The actor can revoke permission without the venue's approval.
+    choice TradeAuthorization_Revoke : TradeAuthorization_Revoke_Result
+      controller actor
+      do pure (TradeAuthorization_Revoke_Result {})
+
+-- | The actor creates a proposal. The venue accepts it to create an
+-- authorization. Acceptance does not change other authorizations.
+template TradeAuthorizationProposal
+  with
+    authorization : TradeAuthorization
+  where
+    signatory authorization.actor
+    observer authorization.venue
+    ensure wellFormedAuthorization authorization
+
+    choice TradeAuthorizationProposal_Accept : TradeAuthorizationProposal_Accept_Result
+      controller authorization.venue
+      do
+        now <- getTime
+        assertMsg "Authorization has expired" $ now < authorization.expiresAt
+        existing <- lookupByKey @TradeAuthorization (authorization.venue, authorization.authorizationUuid)
+        assertMsg "Authorization UUID is already active" $ existing == None
+        authorizationCid <- create authorization
+        pure TradeAuthorizationProposal_Accept_Result with authorizationCid
+
+    choice TradeAuthorizationProposal_Cancel : TradeAuthorizationProposal_Cancel_Result
+      controller authorization.actor
+      do pure (TradeAuthorizationProposal_Cancel_Result {})
+
+data TradeAuthorization_Revoke_Result = TradeAuthorization_Revoke_Result {}
+  deriving (Eq, Show)
+
+data TradeAuthorizationProposal_Accept_Result = TradeAuthorizationProposal_Accept_Result
+  with
+    authorizationCid : ContractId TradeAuthorization
+  deriving (Eq, Show)
+
+data TradeAuthorizationProposal_Cancel_Result = TradeAuthorizationProposal_Cancel_Result {}
+  deriving (Eq, Show)
+
+-- Check field formats and pool references. This does not check key validity,
+-- pool existence or expiry.
+wellFormedAuthorization : TradeAuthorization -> Bool
+wellFormedAuthorization authorization =
+  isUuid authorization.authorizationUuid
+    && wellFormedPublicKey authorization.scheme authorization.publicKey
+    && not (null authorization.pools)
+    && unique authorization.pools
+    && all validPool authorization.pools
+  where
+    validPool pool =
+      pool.venue == authorization.venue
+        && pool.ammId /= ""
+        && pool.instrument1 /= pool.instrument2
+        && pool.vault /= authorization.actor
+
+-- | SLH-DSA-SHA2-192s public keys contain 48 bytes (NIST FIPS 205).
+-- Encode these bytes as 96 lowercase hexadecimal characters.
+wellFormedPublicKey : SigningScheme -> Text -> Bool
+wellFormedPublicKey scheme publicKey = case scheme of
+  SLHDSASHA2_192s -> isLowerHex 96 publicKey
+
+-- | Check the lowercase hexadecimal UUID format: 8-4-4-4-12.
+isUuid : Text -> Bool
+isUuid text = case T.splitOn "-" text of
+  [a, b, c, d, e] ->
+    isLowerHex 8 a && isLowerHex 4 b && isLowerHex 4 c && isLowerHex 4 d && isLowerHex 12 e
+  _ -> False
+
+-- | Whether the text is exactly this many characters of @0-9a-f@.
+isLowerHex : Int -> Text -> Bool
+isLowerHex len text =
+  T.length text == len && all (`elem` hexDigits) (T.explode text)
+
+hexDigits : [Text]
+hexDigits = T.explode "0123456789abcdef"

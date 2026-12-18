@@ -10,6 +10,10 @@ module TC.Public.Order.Types
   , Input(..)
   , Output(..)
   , OrderSpec(..)
+  , SwapPlanDirection(..)
+  , SwapPlan(..)
+  , OrderSubPlan(..)
+  , expandOrderSubPlan
   , Outcome(..)
   , PositionSnapshot(..)
   , InstrumentContext(..)
@@ -22,6 +26,7 @@ module TC.Public.Order.Types
   ) where
 
 import DA.Map (Map)
+import DA.Map qualified as Map
 
 import Splice.Api.Token.AllocationInstructionV2 (AllocationFactory)
 import Splice.Api.Token.AllocationV2 (Allocation, SettlementFactory)
@@ -143,6 +148,63 @@ data OrderSpec = OrderSpec
     output : Output
     expiresAt : Optional Time
   deriving (Eq, Ord, Show)
+
+-- | Select the fixed swap amount without sending instrument IDs.
+-- Input fixes the amount sold; output fixes the amount bought.
+-- Instrument numbers refer to the factory's pool.
+data SwapPlanDirection
+  = SwapInput1
+  | SwapInput2
+  | SwapOutput1
+  | SwapOutput2
+  deriving (Eq, Ord, Show)
+
+-- | Reduce submission size by sharing swap settings.
+-- Each pair contains (amountIn, minOut) for exact input, or
+-- (amountOut, maxIn) for exact output. Creation reserves no funds.
+data SwapPlan = SwapPlan with
+    direction : SwapPlanDirection
+    sqrtPriceLimit : Numeric 20
+    funding : Funding
+    expiresAt : Optional Time
+    orders : [(Decimal, Decimal)]
+  deriving (Eq, Ord, Show)
+
+-- | Combine full order specifications and compact swaps in input order.
+-- Use separate groups when settings differ. Empty groups are invalid.
+data OrderSubPlan
+  = Orders [OrderSpec]
+  | Swaps SwapPlan
+  deriving (Eq, Ord, Show)
+
+-- | Restore full order specifications for the factory's validation.
+-- This function preserves input order but does not validate orders.
+expandOrderSubPlan : PoolRef -> OrderSubPlan -> [OrderSpec]
+expandOrderSubPlan pool = \case
+  Orders specs -> specs
+  Swaps plan ->
+    let (exactInput, exactInstrument, otherInstrument) = case plan.direction of
+          SwapInput1 -> (True, pool.instrument1, pool.instrument2)
+          SwapInput2 -> (True, pool.instrument2, pool.instrument1)
+          SwapOutput1 -> (False, pool.instrument1, pool.instrument2)
+          SwapOutput2 -> (False, pool.instrument2, pool.instrument1)
+    in flip map plan.orders \(amount, bound) ->
+      OrderSpec with
+        operation = OpSwap
+          (if exactInput
+            then SwapExactInput exactInstrument amount
+            else SwapExactOutput exactInstrument amount)
+          plan.sqrtPriceLimit
+        input = Input with
+          maxDebits = Map.singleton
+            (if exactInput then exactInstrument else otherInstrument)
+            (if exactInput then amount else bound)
+          funding = plan.funding
+        output = Output with
+          minOutputs = Map.singleton
+            (if exactInput then otherInstrument else exactInstrument)
+            (if exactInput then bound else amount)
+        expiresAt = plan.expiresAt
 
 -- | Terminal or transitional outcome of one order.
 data Outcome

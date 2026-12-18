@@ -4,6 +4,10 @@
 module TC.Public.Order
   ( Factory(..)
   , Factory_CreateOrders(..)
+  , Factory_CreateOrdersV2(..)
+  , OrderRouter(..)
+  , OrderRouter_CreateOrders(..)
+  , PoolPlan(..)
   , Factory_CreateOrders_Result(..)
   , Factory_CreateStandingAllocation(..)
   , Factory_CreateStandingAllocation_Result(..)
@@ -20,6 +24,11 @@ module TC.Public.Order
   , Result_MarkSettled(..)
   , validateOrderStatic
   , validFunding
+  , prepareFunding
+  , validateFundingSources
+  , validatePlannedDebitsDistinct
+  , validateDebitSource
+  , poolInstrumentsOf
   ) where
 
 import DA.Foldable (forA_)
@@ -43,14 +52,15 @@ import TC.Public.Order.Allocation
   , acceptTransferInstruction
   , assertE
   , checkAllocation
+  , checkHoldingV1Signatory
+  , checkTransferSignatory
   , createSettlementAllocation
-  , fundSettlementAllocation
   , fundVaultDebit
   , prepareDebit
   , require
   , requireE
-  , tcSettlementId
   , requireSome
+  , tcSettlementId
   , validateContext
   )
 import TC.Public.Order.Types
@@ -80,26 +90,19 @@ template Factory
         actor : Party
         specs : [OrderSpec]
       controller actor
+      do createOrders this actor specs
+
+    -- | Supports compact swaps or full order specifications.
+    -- Create orders in input order. Reject empty groups and invalid orders.
+    nonconsuming choice Factory_CreateOrdersV2 : Factory_CreateOrders_Result
+      with
+        actor : Party
+        plan : [OrderSubPlan]
+      controller actor
       do
-        require "Order batch must not be empty" $ not $ null specs
-        now <- getTime
-        forA_ specs \spec -> do
-          assertE $ validateOrderStatic pool tickSpacing spec
-          require "Order must not be expired" $ notExpired spec.expiresAt now
-          validateFundingSources actor pool spec.input.funding
-        orderCids <- forA specs \spec ->
-          create Order with
-            actor
-            venue
-            vault
-            pool
-            tickSpacing
-            operation = spec.operation
-            input = spec.input
-            output = spec.output
-            createdAt = now
-            expiresAt = spec.expiresAt
-        pure Factory_CreateOrders_Result with orderCids
+        let expanded = map (expandOrderSubPlan pool) plan
+        require "Order groups must not be empty" $ all (not . null) expanded
+        createOrders this actor (concat expanded)
 
     -- | Create a standing settlement allocation for the actor. The choice
     -- arguments carry Token Standard interface IDs and extra arguments.
@@ -120,20 +123,65 @@ template Factory
           allocationCid
           changeHoldingCids = concatMap snd (TextMap.toList changeCids)
 
-    -- | Fund a standing settlement allocation from the actor's holdings.
+    -- | DEPRECATED. Use Factory_CreateStandingAllocation.
     nonconsuming choice Factory_FundStandingAllocation : Factory_FundStandingAllocation_Result
       with
         args : FundSettlementAllocationArgs
       controller args.allocationActor
       do
-        require "Funding must belong to this pool" $
-          args.ammId == pool.ammId && args.instruments == factoryInstruments this
-        require "Funding venue must be the factory venue" $
-          args.venue == venue
-        (successorCid, changeCids) <- fundSettlementAllocation args
-        pure Factory_FundStandingAllocation_Result with
-          allocationCid = successorCid
-          changeHoldingCids = concatMap snd (TextMap.toList changeCids)
+        fail "Factory_FundStandingAllocation is deprecated. Use Factory_CreateStandingAllocation."
+
+-- | Submit orders to several pools without giving one pool authority over another.
+-- The actor owns the router. Each target factory authorizes its own orders.
+template OrderRouter
+  with
+    actor : Party
+  where
+    signatory actor
+
+    -- | Create all planned orders in one transaction, in input order.
+    -- Any failure cancels all creation. Disclose factories the actor cannot read.
+    nonconsuming choice OrderRouter_CreateOrders : Factory_CreateOrders_Result
+      with
+        plan : [PoolPlan]
+      controller actor
+      do
+        require "Pool plan must not be empty" $ not $ null plan
+        results <- forA plan \subPlan ->
+          exercise subPlan.factoryCid Factory_CreateOrdersV2 with
+            actor
+            plan = subPlan.plan
+        pure Factory_CreateOrders_Result with
+          orderCids = concatMap (.orderCids) results
+
+-- | Select the factory that authorizes these order groups.
+-- Repeat a factory entry to place other pools' orders between its groups.
+data PoolPlan = PoolPlan with
+    factoryCid : ContractId Factory
+    plan : [OrderSubPlan]
+  deriving (Eq, Show)
+
+createOrders : Factory -> Party -> [OrderSpec] -> Update Factory_CreateOrders_Result
+createOrders factory actor specs = do
+  require "Order batch must not be empty" $ not $ null specs
+  now <- getTime
+  forA_ specs \spec -> do
+    assertE $ validateOrderStatic factory.pool factory.tickSpacing spec
+    require "Order must not be expired" $ notExpired spec.expiresAt now
+    validateFundingSources actor factory.pool spec.input.funding
+  orderCids <- forA specs \spec ->
+    create Order with
+      actor
+      venue = factory.venue
+      vault = factory.vault
+      pool = factory.pool
+      tickSpacing = factory.tickSpacing
+      operation = spec.operation
+      input = spec.input
+      output = spec.output
+      createdAt = now
+      expiresAt = spec.expiresAt
+  pure Factory_CreateOrders_Result with orderCids
 
 factoryInstruments : Factory -> [InstrumentId]
 factoryInstruments f = [f.pool.instrument1, f.pool.instrument2]
@@ -220,93 +268,11 @@ template Order
         now <- getTime
         require "Order must not be expired" $ notExpired expiresAt now
         orderRecord <- fetch self
-        require "Planned debits must name distinct instruments" $
-          List.unique (map (.instrument) plannedDebits)
+        validatePlannedDebitsDistinct plannedDebits
         forA_ plannedDebits \debit -> validateDebit orderRecord debit
         validateOutputs orderRecord plannedOutputs
-        require "Context accounts must have an owner" $
-          all (\ctx -> isSome ctx.account.owner) contexts
-        let allowsVaultContext = case orderRecord.input.funding of
-              FundingTransfersToVault _ -> True
-              _ -> False
-        require "Contexts must belong to the order actor or the vault" $
-          all (\ctx -> case ctx.account.owner of
-            Some owner -> owner == orderRecord.actor
-              || (allowsVaultContext && owner == orderRecord.vault)
-            None -> False) contexts
-        let ctxByPair = Map.fromList
-              [ ((owner, ctx.instrument), ctx)
-              | ctx <- contexts
-              , Some owner <- [ctx.account.owner]
-              ]
-            actorPair instrument = (orderRecord.actor, instrument)
-            debitOwner source = case source of
-              DebitTransferToVault _ -> orderRecord.vault
-              _ -> orderRecord.actor
-            requiredPairs =
-              [ (debitOwner debit.source, debit.instrument)
-              | debit <- plannedDebits
-              ]
-              <> [ actorPair instrument
-                 | (instrument, amount) <- Map.toList plannedOutputs
-                 , amount > 0.0
-                 ]
-        require "Contexts must name distinct owners and instruments" $
-          Map.size ctxByPair == length contexts
-        require "Each debit and positive output needs its owner's context" $
-          all (`Map.member` ctxByPair) requiredPairs
-        prepared <- forA (Map.toList ctxByPair) \((owner, instrument), ctx) -> do
-          let debits = [debit | debit <- plannedDebits,
-                               debit.instrument == instrument,
-                               debitOwner debit.source == owner]
-          outcome <- case debits of
-            [] -> do
-              validateContext venue owner orderRecord.pool.ammId
-                (poolInstrumentsOf orderRecord.pool) ctx
-              pure ([], [])
-            [debit] -> case debit.source of
-              DebitTransferToVault offers -> do
-                funded <- fundVaultDebit
-                  venue actor vault orderRecord.pool.ammId
-                  (poolInstrumentsOf orderRecord.pool)
-                  ctx (Map.lookup (actorPair instrument) ctxByPair)
-                  debit.amount offers
-                pure ([funded.allocationCid], funded.changeHoldingCids)
-              _ -> prepareInstrument orderRecord ctx instrument debits
-            _ -> fail "One instrument must have one planned debit"
-          pure ((owner, instrument), outcome)
-        let preparedByPair = Map.fromList prepared
-        -- Positive outputs always receive through an actor-owned
-        -- context; vault funding never supplies a receiver here.
-        receiving <- forA
-          [pair | pair@((owner, _), _) <- Map.toList ctxByPair, owner == orderRecord.actor]
-          \((_, instrument), ctx) ->
-            if fromOptional 0.0 (Map.lookup instrument plannedOutputs) > 0.0
-              then do
-                let inputAllocations = fst $ fromOptional ([], []) $
-                      Map.lookup (orderRecord.actor, instrument) preparedByPair
-                allocationCid <- case inputAllocations of
-                  [allocationCid] -> pure allocationCid
-                  [] -> case ctx.targetAllocationCid of
-                    Some allocationCid -> pure allocationCid
-                    None -> createEmptyReceiving venue actor orderRecord ctx
-                  _ -> fail "One instrument must select one allocation"
-                pure (instrument, Some allocationCid)
-              else pure (instrument, None)
-        pure Order_PrepareFunding_Result with
-          inputAllocations = Map.fromList
-            [ (instrument, allocations)
-            | ((_, instrument), (allocations, _)) <- prepared
-            , not (null allocations)
-            ]
-          receivingAllocations = Map.fromList
-            [ (instrument, allocationCid)
-            | (instrument, Some allocationCid) <- receiving
-            ]
-          changeHoldingCids = concat
-            [ changeCids
-            | (_, (_, changeCids)) <- prepared
-            ]
+        prepareFunding orderRecord.actor orderRecord.pool orderRecord.input.funding
+          plannedDebits plannedOutputs contexts []
 
     -- | Read one signed funding source. The venue and vault controllers
     -- supply the read, and the order's actor and vault signatories
@@ -468,9 +434,6 @@ validateOrderStatic pool tickSpacing spec = do
       requireE "Collection funding must be standing" $
         spec.input.funding == FundingStanding
 
-poolInstrumentsOf : PoolRef -> [InstrumentId]
-poolInstrumentsOf p = [p.instrument1, p.instrument2]
-
 -- | Explicit funding kinds need a nonempty source list. One order cannot
 -- mix source kinds because the constructor already fixes the kind.
 validFunding : Funding -> Bool
@@ -481,7 +444,134 @@ validFunding = \case
   FundingTransfersToActor cids -> not (null cids) && List.unique cids
   FundingTransfersToVault cids -> not (null cids) && List.unique cids
 
--- Source validation does not reserve or consume tokens.
+-- | Prepare allocations for the planned debits and outputs.
+-- The planned amounts and funding sources must already satisfy the order limits.
+prepareFunding
+  : Party
+  -> PoolRef
+  -> Funding
+  -> [PlannedDebit]
+  -> Map InstrumentId Decimal
+  -> [InstrumentContext]
+  -> [InstrumentId]
+  -> Update Order_PrepareFunding_Result
+prepareFunding actor pool funding plannedDebits plannedOutputs contexts requiredReceiving = do
+  ctxByPair <- validateContexts actor pool funding plannedDebits plannedOutputs contexts requiredReceiving
+  prepared <- prepareDebits actor pool plannedDebits ctxByPair
+  receiving <- prepareReceiving actor pool plannedOutputs requiredReceiving ctxByPair prepared
+  pure $ fundingResult prepared receiving
+
+-- Select the owner whose allocation funds the debit.
+fundingOwner : Party -> PoolRef -> DebitSource -> Party
+fundingOwner actor pool = \case
+  DebitTransferToVault _ -> pool.vault
+  _ -> actor
+
+-- Check ownership, uniqueness, and coverage before moving funds.
+validateContexts
+  : Party -> PoolRef -> Funding -> [PlannedDebit] -> Map InstrumentId Decimal
+  -> [InstrumentContext] -> [InstrumentId]
+  -> Update (Map (Party, InstrumentId) InstrumentContext)
+validateContexts actor pool funding plannedDebits plannedOutputs contexts requiredReceiving = do
+  let allowsVaultContext = case funding of
+        FundingTransfersToVault _ -> True
+        _ -> False
+      requiredPairs =
+        [(fundingOwner actor pool debit.source, debit.instrument) | debit <- plannedDebits]
+        <> [(actor, instrument) | (instrument, amount) <- Map.toList plannedOutputs, amount > 0.0]
+        <> [(actor, instrument) | instrument <- requiredReceiving]
+  require "Context accounts must have an owner" $
+    all (\ctx -> isSome ctx.account.owner) contexts
+  require "Contexts must belong to the order actor or the vault" $
+    all (\ctx -> case ctx.account.owner of
+      Some owner -> owner == actor
+        || (allowsVaultContext && owner == pool.vault)
+      None -> False) contexts
+  let ctxByPair = Map.fromList
+        [ ((owner, ctx.instrument), ctx)
+        | ctx <- contexts
+        , Some owner <- [ctx.account.owner]
+        ]
+  require "Contexts must name distinct owners and instruments" $
+    Map.size ctxByPair == length contexts
+  require "Each debit and positive output needs its owner's context" $
+    all (`Map.member` ctxByPair) requiredPairs
+  pure ctxByPair
+
+-- Prepare each debit with the context of its funding owner.
+prepareDebits
+  : Party -> PoolRef -> [PlannedDebit] -> Map (Party, InstrumentId) InstrumentContext
+  -> Update [((Party, InstrumentId), ([ContractId AllocationV2.Allocation], [ContractId Holding]))]
+prepareDebits actor pool plannedDebits ctxByPair = do
+  let poolInstruments = poolInstrumentsOf pool
+  forA (Map.toList ctxByPair) \((owner, instrument), ctx) -> do
+    let debits = [debit | debit <- plannedDebits,
+                         debit.instrument == instrument,
+                         fundingOwner actor pool debit.source == owner]
+    outcome <- case debits of
+      [] -> do
+        validateContext pool.venue owner pool.ammId poolInstruments ctx
+        pure ([], [])
+      [debit] -> case debit.source of
+        DebitTransferToVault offers -> do
+          funded <- fundVaultDebit
+            pool.venue actor pool.vault pool.ammId
+            poolInstruments
+            ctx (Map.lookup ((actor, instrument)) ctxByPair)
+            debit.amount offers
+          pure ([funded.allocationCid], funded.changeHoldingCids)
+        _ -> prepareInstrument actor pool ctx instrument debits
+      _ -> fail "One instrument must have one planned debit"
+    pure ((owner, instrument), outcome)
+
+-- Select actor-owned allocations for outputs and required receivers.
+prepareReceiving
+  : Party -> PoolRef -> Map InstrumentId Decimal -> [InstrumentId]
+  -> Map (Party, InstrumentId) InstrumentContext
+  -> [((Party, InstrumentId), ([ContractId AllocationV2.Allocation], [ContractId Holding]))]
+  -> Update [(InstrumentId, Optional (ContractId AllocationV2.Allocation))]
+prepareReceiving actor pool plannedOutputs requiredReceiving ctxByPair prepared = do
+  let preparedByPair = Map.fromList prepared
+  -- Keep output allocations under the actor's ownership, even when the vault funds the debit.
+  forA
+    [pair | pair@((owner, _), _) <- Map.toList ctxByPair, owner == actor]
+    \((_, instrument), ctx) ->
+      if fromOptional 0.0 (Map.lookup instrument plannedOutputs) > 0.0
+          || instrument `elem` requiredReceiving
+        then do
+          let inputAllocations = fst $ fromOptional ([], []) $
+                Map.lookup (actor, instrument) preparedByPair
+          allocationCid <- case inputAllocations of
+            [allocationCid] -> pure allocationCid
+            [] -> case ctx.targetAllocationCid of
+              Some allocationCid -> pure allocationCid
+              None -> createEmptyReceiving actor pool ctx
+            _ -> fail "One instrument must select one allocation"
+          pure (instrument, Some allocationCid)
+        else pure (instrument, None)
+
+-- Return the selected allocations and all change holdings.
+fundingResult
+  : [((Party, InstrumentId), ([ContractId AllocationV2.Allocation], [ContractId Holding]))]
+  -> [(InstrumentId, Optional (ContractId AllocationV2.Allocation))]
+  -> Order_PrepareFunding_Result
+fundingResult prepared receiving =
+  Order_PrepareFunding_Result with
+    inputAllocations = Map.fromList
+      [ (instrument, allocations)
+      | ((_, instrument), (allocations, _)) <- prepared
+      , not (null allocations)
+      ]
+    receivingAllocations = Map.fromList
+      [ (instrument, allocationCid)
+      | (instrument, Some allocationCid) <- receiving
+      ]
+    changeHoldingCids = concat
+      [ changeCids
+      | (_, (_, changeCids)) <- prepared
+      ]
+
+-- | Check source ownership, pool instruments, and transfer status without moving funds.
 validateFundingSources : Party -> PoolRef -> Funding -> Update ()
 validateFundingSources actor pool = \case
   FundingStanding -> pure ()
@@ -495,44 +585,199 @@ validateFundingSources actor pool = \case
       poolInstruments = poolInstrumentsOf pool) cid
     pure ()
   FundingHoldings cids -> forA_ cids \cid -> do
-    holding <- view <$> fetch @HoldingV1.Holding cid
+    holdingIntf <- fetch @HoldingV1.Holding cid
+    let holding = view @HoldingV1.Holding holdingIntf
     require "Holding owner must be the order actor" $ holding.owner == actor
     require "Holding instrument must be a pool instrument" $
       holding.instrumentId `elem` poolInstrumentsOf pool
+    assertE $ checkHoldingV1Signatory holdingIntf
     require "Holding amount must be positive" $ holding.amount > 0.0
   FundingTransfersToActor cids -> forA_ cids \cid -> do
-    instruction <- view <$> fetch @TransferInstructionV1.TransferInstruction cid
+    instructionIntf <- fetch @TransferInstructionV1.TransferInstruction cid
+    let instruction = view @TransferInstructionV1.TransferInstruction instructionIntf
     require "Transfer receiver must be the order actor" $
       instruction.transfer.receiver == actor
     require "Transfer instrument must be a pool instrument" $
       instruction.transfer.instrumentId `elem` poolInstrumentsOf pool
+    assertE $ checkTransferSignatory instructionIntf
     require "Transfer amount must be positive" $ instruction.transfer.amount > 0.0
     require "Transfer must await receiver acceptance" $
       instruction.status == TransferInstructionV1.TransferPendingReceiverAcceptance
   FundingTransfersToVault cids -> do
     require "Direct funding actor must differ from the vault" $ actor /= pool.vault
     forA_ cids \cid -> do
-      instruction <- view <$> fetch @TransferInstructionV1.TransferInstruction cid
+      instructionIntf <- fetch @TransferInstructionV1.TransferInstruction cid
+      let instruction = view @TransferInstructionV1.TransferInstruction instructionIntf
       require "Transfer sender must be the order actor" $
         instruction.transfer.sender == actor
       require "Transfer receiver must be the pool vault" $
         instruction.transfer.receiver == pool.vault
       require "Transfer instrument must be a pool instrument" $
         instruction.transfer.instrumentId `elem` poolInstrumentsOf pool
+      assertE $ checkTransferSignatory instructionIntf
       require "Transfer amount must be positive" $ instruction.transfer.amount > 0.0
       require "Transfer must await receiver acceptance" $
         instruction.status == TransferInstructionV1.TransferPendingReceiverAcceptance
+
+-- | Reject multiple debits for the same instrument.
+validatePlannedDebitsDistinct : [PlannedDebit] -> Update ()
+validatePlannedDebitsDistinct plannedDebits =
+  require "Planned debits must name distinct instruments" $
+    List.unique (map (.instrument) plannedDebits)
+
+-- | Check that the debit uses the authorized funding kind and sources.
+validateDebitSource : Funding -> PlannedDebit -> Update ()
+validateDebitSource funding debit = do
+  let sourceMatches = case (funding, debit.source) of
+        (FundingStanding, DebitStanding _) -> True
+        (FundingAllocations signed, DebitAllocations supplied) ->
+          signedSources signed supplied
+        (FundingHoldings signed, DebitHoldings supplied) ->
+          signedSources signed supplied
+        (FundingTransfersToActor signed, DebitTransferToActor supplied) ->
+          signedSources signed supplied
+        (FundingTransfersToVault signed, DebitTransferToVault supplied) ->
+          signedSources signed supplied
+        _ -> False
+  require "Debit sources must come from the order's signed funding" sourceMatches
+
+-- | Check that the selected sources are authorized, nonempty, and distinct.
+signedSources : Ord a => [a] -> [a] -> Bool
+signedSources signed supplied =
+  let authorized = Set.fromList signed
+  in not (null supplied) && List.unique supplied
+    && all (`Set.member` authorized) supplied
+
+poolInstrumentsOf : PoolRef -> [InstrumentId]
+poolInstrumentsOf p = [p.instrument1, p.instrument2]
+
+-- | Prepare the actor's funding for one instrument.
+prepareInstrument
+  : Party
+  -> PoolRef
+  -> InstrumentContext
+  -> InstrumentId
+  -> [PlannedDebit]
+  -> Update ([ContractId AllocationV2.Allocation], [ContractId Holding])
+prepareInstrument actor pool ctx instrument debits = do
+  validateContext pool.venue actor pool.ammId
+    (poolInstrumentsOf pool) ctx
+  case debits of
+    -- Do not move funds for an instrument used only to receive outputs or refunds.
+    [] -> pure ([], [])
+    _ -> do
+      require "One instrument must have exactly one planned debit" $
+        length debits == 1
+      let debit = case debits of
+            (d :: _) -> d
+            [] -> error "unreachable"
+      require "Debit instrument must match the context" $
+        debit.instrument == instrument
+      case debit.source of
+        DebitStanding cid -> useStanding actor pool ctx debit.amount cid
+        DebitAllocations cids -> useEmbedded actor pool ctx debit.amount cids
+        DebitHoldings cids -> fundHoldings actor pool ctx debit.amount instrument cids
+        DebitTransferToActor cids -> acceptAndFund actor pool ctx debit.amount cids
+        DebitTransferToVault _ -> fail "Vault debit requires a vault context"
+
+-- Validate and reuse the selected standing allocation.
+useStanding : Party -> PoolRef -> InstrumentContext -> Decimal -> ContractId AllocationV2.Allocation -> Update ([ContractId AllocationV2.Allocation], [ContractId Holding])
+useStanding actor pool ctx amount allocationCid = do
+  selected <- requireSome "Standing debit requires a selected target allocation" ctx.targetAllocationCid
+  require "Standing debit must use the context's selected allocation" $
+    selected == allocationCid
+  requireAllocationFunding actor pool ctx amount allocationCid
+  pure ([allocationCid], [])
+
+-- Validate and reuse one signed allocation.
+useEmbedded : Party -> PoolRef -> InstrumentContext -> Decimal -> [ContractId AllocationV2.Allocation] -> Update ([ContractId AllocationV2.Allocation], [ContractId Holding])
+useEmbedded actor pool ctx amount allocationCids = case allocationCids of
+  [allocationCid] -> do
+    requireAllocationFunding actor pool ctx amount allocationCid
+    pure ([allocationCid], [])
+  _ -> fail "One instrument must select one embedded allocation"
+
+-- Check holding ownership before funding the allocation.
+fundHoldings : Party -> PoolRef -> InstrumentContext -> Decimal -> InstrumentId -> [ContractId HoldingV1.Holding] -> Update ([ContractId AllocationV2.Allocation], [ContractId Holding])
+fundHoldings actor pool ctx amount instrument holdingCids = do
+  forA_ holdingCids \holdingCid -> do
+    holdingIntf <- fetch @HoldingV1.Holding holdingCid
+    let holding = view @HoldingV1.Holding holdingIntf
+    require "Holding owner must be the order actor" $
+      holding.owner == actor
+    require "Holding instrument must match the planned debit" $
+      holding.instrumentId == instrument
+    assertE $ checkHoldingV1Signatory holdingIntf
+  outcome <- prepareDebit pool.venue actor pool.ammId
+    (poolInstrumentsOf pool) ctx amount
+    (map coerceContractId holdingCids)
+  pure ([outcome.allocationCid], outcome.changeHoldingCids)
+
+-- Accept incoming transfers and fund the allocation.
+acceptAndFund : Party -> PoolRef -> InstrumentContext -> Decimal -> [ContractId TransferInstructionV1.TransferInstruction] -> Update ([ContractId AllocationV2.Allocation], [ContractId Holding])
+acceptAndFund actor pool ctx amount instructionCids = do
+  holdingCids <- concat <$> forA instructionCids
+    (acceptTransferInstruction actor ctx)
+  outcome <- prepareDebit pool.venue actor pool.ammId
+    (poolInstrumentsOf pool) ctx amount holdingCids
+  pure ([outcome.allocationCid], outcome.changeHoldingCids)
+
+-- | Check that the allocation belongs to the actor and can fund the debit.
+requireAllocationFunding
+  : Party
+  -> PoolRef
+  -> InstrumentContext
+  -> Decimal
+  -> ContractId AllocationV2.Allocation
+  -> Update ()
+requireAllocationFunding actor pool ctx amount allocationCid = do
+  checked <- assertE =<< checkAllocation (embeddedCheckArgs actor pool ctx) allocationCid
+  require "Selected allocation must use the context account" $
+    checked.authorizer == ctx.account
+  require "Selected allocation must cover the planned debit" $
+    fromOptional 0.0 (TextMap.lookup ctx.instrument.id checked.nextIterationFunding) >= amount
+
+-- | Specify the required owner, pool, and instrument of an allocation.
+embeddedCheckArgs : Party -> PoolRef -> InstrumentContext -> CheckAllocArgs
+embeddedCheckArgs actor pool ctx = CheckAllocArgs with
+  venue = pool.venue
+  settlementId = tcSettlementId
+  ammId = pool.ammId
+  authorizerOwner = actor
+  instrumentOpt = Some ctx.instrument
+  poolInstruments = poolInstrumentsOf pool
+
+-- | Create an unfunded allocation for the actor to receive tokens.
+createEmptyReceiving : Party -> PoolRef -> InstrumentContext -> Update (ContractId AllocationV2.Allocation)
+createEmptyReceiving actor pool ctx = do
+  validateContext pool.venue actor pool.ammId
+    (poolInstrumentsOf pool) ctx
+  (allocationCid, _changeCids) <- createSettlementAllocation $
+    CreateSettlementAllocationArgs with
+      ammId = pool.ammId
+      instruments = poolInstrumentsOf pool
+      venue = pool.venue
+      allocationActor = actor
+      instrument = ctx.instrument
+      authorizerAccount = ctx.account
+      initialFunding = None
+      inputHoldingCids = []
+      allocationFactoryCid = ctx.allocationFactoryCid
+      extraArgs = ctx.allocationExtraArgs
+  pure allocationCid
 
 -- | Read one signed holding under the order's actor and vault
 -- signatures. Current funding validation semantics apply: the owner,
 -- instrument, amount, and lock state must match a usable actor holding.
 readHoldingSource : Order -> ContractId HoldingV1.Holding -> Update (Either Text FundingSourceView)
 readHoldingSource order cid = do
-  holding <- view <$> fetch @HoldingV1.Holding cid
+  holdingIntf <- fetch @HoldingV1.Holding cid
+  let holding = view @HoldingV1.Holding holdingIntf
   pure $ do
     requireE "Holding owner must be the order actor" $ holding.owner == order.actor
     requireE "Holding instrument must be a pool instrument" $
       holding.instrumentId `elem` poolInstrumentsOf order.pool
+    checkHoldingV1Signatory holdingIntf
     requireE "Holding amount must be positive" $ holding.amount > 0.0
     requireE "Holding must be unlocked" $ isNone holding.lock
     Right FundingSourceView with
@@ -545,12 +790,14 @@ readHoldingSource order cid = do
 readIncomingOfferSource
   : Order -> ContractId TransferInstructionV1.TransferInstruction -> Update (Either Text FundingSourceView)
 readIncomingOfferSource order cid = do
-  instruction <- view <$> fetch @TransferInstructionV1.TransferInstruction cid
+  instructionIntf <- fetch @TransferInstructionV1.TransferInstruction cid
+  let instruction = view @TransferInstructionV1.TransferInstruction instructionIntf
   pure $ do
     requireE "Transfer receiver must be the order actor" $
       instruction.transfer.receiver == order.actor
     requireE "Transfer instrument must be a pool instrument" $
       instruction.transfer.instrumentId `elem` poolInstrumentsOf order.pool
+    checkTransferSignatory instructionIntf
     requireE "Transfer amount must be positive" $ instruction.transfer.amount > 0.0
     requireE "Transfer must await receiver acceptance" $
       instruction.status == TransferInstructionV1.TransferPendingReceiverAcceptance
@@ -564,7 +811,8 @@ readIncomingOfferSource order cid = do
 readVaultOfferSource
   : Order -> ContractId TransferInstructionV1.TransferInstruction -> Update (Either Text FundingSourceView)
 readVaultOfferSource order cid = do
-  instruction <- view <$> fetch @TransferInstructionV1.TransferInstruction cid
+  instructionIntf <- fetch @TransferInstructionV1.TransferInstruction cid
+  let instruction = view @TransferInstructionV1.TransferInstruction instructionIntf
   pure $ do
     requireE "Transfer sender must be the order actor" $
       instruction.transfer.sender == order.actor
@@ -572,6 +820,7 @@ readVaultOfferSource order cid = do
       instruction.transfer.receiver == order.vault
     requireE "Transfer instrument must be a pool instrument" $
       instruction.transfer.instrumentId `elem` poolInstrumentsOf order.pool
+    checkTransferSignatory instructionIntf
     requireE "Transfer amount must be positive" $ instruction.transfer.amount > 0.0
     requireE "Transfer must await receiver acceptance" $
       instruction.status == TransferInstructionV1.TransferPendingReceiverAcceptance
@@ -613,75 +862,6 @@ createResult orderCid order now outcome actualInputs actualOutputs positionSnaps
     positionSnapshot
     executedAt = now
 
--- | One instrument's share of the preparation.
-prepareInstrument
-  : Order
-  -> InstrumentContext
-  -> InstrumentId
-  -> [PlannedDebit]
-  -> Update ([ContractId AllocationV2.Allocation], [ContractId Holding])
-prepareInstrument order ctx instrument debits = do
-  validateContext order.venue order.actor order.pool.ammId (poolInstrumentsOf order.pool) ctx
-  case debits of
-    -- No actor debit for this instrument: the context only supplies a
-    -- receiving allocation or a direct-funding refund receiver.
-    [] -> pure ([], [])
-    _ -> do
-      require "One instrument must have exactly one planned debit" $
-        length debits == 1
-      let debit = case debits of
-            (d :: _) -> d
-            [] -> error "unreachable"
-      require "Debit instrument must match the context" $
-        debit.instrument == instrument
-      case debit.source of
-        DebitStanding allocationCid -> do
-          selected <- requireSome "Standing debit requires a selected target allocation" ctx.targetAllocationCid
-          require "Standing debit must use the context's selected allocation" $
-            selected == allocationCid
-          requireAllocationFunding order ctx debit.amount allocationCid
-          pure ([allocationCid], [])
-        DebitAllocations allocationCids -> case allocationCids of
-          [allocationCid] -> do
-            requireAllocationFunding order ctx debit.amount allocationCid
-            pure ([allocationCid], [])
-          _ -> fail "One instrument must select one embedded allocation"
-        DebitHoldings holdingCids -> do
-          forA_ holdingCids \holdingCid -> do
-            holding <- view <$> fetch @HoldingV1.Holding holdingCid
-            require "Holding owner must be the order actor" $
-              holding.owner == order.actor
-            require "Holding instrument must match the planned debit" $
-              holding.instrumentId == instrument
-          outcome <- prepareDebit order.venue order.actor order.pool.ammId
-            (poolInstrumentsOf order.pool) ctx debit.amount (map coerceContractId holdingCids)
-          pure ([outcome.allocationCid], outcome.changeHoldingCids)
-        DebitTransferToActor instructionCids -> do
-          holdingCids <- concat <$> forA instructionCids (acceptTransferInstruction order.actor ctx)
-          outcome <- prepareDebit order.venue order.actor order.pool.ammId (poolInstrumentsOf order.pool) ctx debit.amount holdingCids
-          pure ([outcome.allocationCid], outcome.changeHoldingCids)
-        DebitTransferToVault _ ->
-          fail "TC.Public.Order.prepareInstrument: vault debit requires a vault context"
-
-requireAllocationFunding
-  : Order -> InstrumentContext -> Decimal -> ContractId AllocationV2.Allocation -> Update ()
-requireAllocationFunding order ctx amount allocationCid = do
-  checked <- assertE =<< checkAllocation (embeddedCheckArgs order ctx) allocationCid
-  require "Selected allocation must use the context account" $
-    checked.authorizer == ctx.account
-  require "Selected allocation must cover the planned debit" $
-    fromOptional 0.0 (TextMap.lookup ctx.instrument.id checked.nextIterationFunding) >= amount
-
--- | Validation arguments for an embedded allocation of this order.
-embeddedCheckArgs : Order -> InstrumentContext -> CheckAllocArgs
-embeddedCheckArgs order ctx = CheckAllocArgs with
-  venue = order.venue
-  settlementId = tcSettlementId
-  ammId = order.pool.ammId
-  authorizerOwner = order.actor
-  instrumentOpt = Some ctx.instrument
-  poolInstruments = poolInstrumentsOf order.pool
-
 -- | Validate one planned debit against the order's stored input limits.
 validateDebit : Order -> PlannedDebit -> Update ()
 validateDebit order debit = do
@@ -690,22 +870,7 @@ validateDebit order debit = do
     Map.lookup debit.instrument order.input.maxDebits
   require "Planned debit must not exceed the input maximum" $
     debit.amount <= maximumDebit
-  let sourceMatches = case (order.input.funding, debit.source) of
-        (FundingStanding, DebitStanding _) -> True
-        (FundingAllocations signed, DebitAllocations supplied) -> signedSources signed supplied
-        (FundingHoldings signed, DebitHoldings supplied) -> signedSources signed supplied
-        (FundingTransfersToActor signed, DebitTransferToActor supplied) ->
-          signedSources signed supplied
-        (FundingTransfersToVault signed, DebitTransferToVault supplied) ->
-          signedSources signed supplied
-        _ -> False
-  require "Debit sources must come from the order's signed funding" sourceMatches
-
-signedSources : Ord a => [a] -> [a] -> Bool
-signedSources signed supplied =
-  let authorized = Set.fromList signed
-  in not (null supplied) && List.unique supplied
-    && all (`Set.member` authorized) supplied
+  validateDebitSource order.input.funding debit
 
 -- Supplied legs can describe a partial fill. Explicit minima still apply.
 validateOutputs : Order -> Map InstrumentId Decimal -> Update ()
@@ -741,19 +906,3 @@ maybeToList = \case
   Some a -> [a]
   None -> []
 
-createEmptyReceiving : Party -> Party -> Order -> InstrumentContext -> Update (ContractId AllocationV2.Allocation)
-createEmptyReceiving venue actor order ctx = do
-  validateContext venue actor order.pool.ammId (poolInstrumentsOf order.pool) ctx
-  (allocationCid, _changeCids) <- createSettlementAllocation $
-    CreateSettlementAllocationArgs with
-      ammId = order.pool.ammId
-      instruments = poolInstrumentsOf order.pool
-      venue
-      allocationActor = actor
-      instrument = ctx.instrument
-      authorizerAccount = ctx.account
-      initialFunding = None
-      inputHoldingCids = []
-      allocationFactoryCid = ctx.allocationFactoryCid
-      extraArgs = ctx.allocationExtraArgs
-  pure allocationCid

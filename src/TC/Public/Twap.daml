@@ -1,0 +1,296 @@
+-- | Sell a specified amount in scheduled slices.
+-- Store the signed funding sources at creation.
+-- Prepare funding once before slice execution.
+module TC.Public.Twap
+  ( Factory(..)
+  , Factory_CreateOrder(..)
+  , Factory_CreateOrder_Result(..)
+  , Order(..)
+  , Spec(..)
+  , Order_ExecuteSlice(..)
+  , Order_ExecuteSlice_Result(..)
+  , Order_PrepareFunding(..)
+  , Order_PrepareFunding_Result(..)
+  , Order_Cancel(..)
+  , Order_Reject(..)
+  , Order_Reject_Result(..)
+  , Rejection(..)
+  , sliceDue
+  ) where
+
+import DA.Foldable (forA_)
+import DA.Map qualified as Map
+import DA.Time (RelTime, convertRelTimeToMicroseconds, seconds, subTime)
+
+import Splice.Api.Token.HoldingV1 (InstrumentId)
+
+import TC.Public.Order qualified as PublicOrder
+import TC.Public.Order.Allocation (require)
+import TC.Public.Order.Types
+  ( Funding(..)
+  , InstrumentContext
+  , PlannedDebit(..)
+  , PoolRef(..)
+  )
+
+template Order
+  with
+    actor : Party
+      -- ^ The seller
+    pool : PoolRef
+    inputInstrument : InstrumentId
+    total : Decimal
+      -- ^ Amount to sell in the window
+    sold : Decimal
+    maxSlice : Decimal
+    repeatEvery : RelTime
+      -- ^ At most one slice is executed in each interval.
+    startAt : Time
+      -- ^ Inclusive
+    endAt : Time
+      -- ^ Exclusive
+    floorPrice : Decimal
+      -- ^ Lowest output for each unit sold, after fees
+    lastExecutedAt : Optional Time
+    funding : Funding
+      -- ^ Sources that the actor authorizes for preparation.
+    prepared : Bool
+      -- ^ Permit slice execution after funding preparation succeeds.
+  where
+    signatory actor, pool.vault
+    observer pool.venue
+    ensure validSchedule this
+
+    -- | Prepare the full amount before the first slice executes.
+    -- Require venue and vault approval for the token factory calls.
+    -- Replace the pending order with a prepared order to prevent repeated
+    -- preparation. The prepared order does not reserve allocation funds.
+    choice Order_PrepareFunding : Order_PrepareFunding_Result
+      with
+        plannedDebits : [PlannedDebit]
+        contexts : [InstrumentContext]
+      controller pool.venue, pool.vault
+      do
+        require "TWAP order funding is already prepared" $ not prepared
+        now <- getTime
+        require "TWAP order must not be expired" $ now < endAt
+        require "TWAP order schedule must be valid" $ validSchedule this
+        PublicOrder.validatePlannedDebitsDistinct plannedDebits
+        require "TWAP planned debits must use only the input instrument" $
+          all (\debit -> debit.instrument == inputInstrument) plannedDebits
+        require "TWAP planned debits must sum to the order total" $
+          sum (map (.amount) plannedDebits) == total
+        forA_ plannedDebits \debit -> do
+          require "Planned debit must be positive" $ debit.amount > 0.0
+          PublicOrder.validateDebitSource funding debit
+        PublicOrder.validateFundingSources actor pool funding
+        let otherInstrument =
+              if inputInstrument == pool.instrument1
+                then pool.instrument2
+                else pool.instrument1
+        fundingResult <- PublicOrder.prepareFunding actor pool funding plannedDebits
+          (Map.singleton otherInstrument 0.0) contexts [otherInstrument]
+        orderCid <- create this with prepared = True
+        pure Order_PrepareFunding_Result with
+          orderCid
+          funding = fundingResult
+
+    -- | Record a sale and advance the order schedule.
+    choice Order_ExecuteSlice : Order_ExecuteSlice_Result
+      with
+        amount : Decimal
+        output : Decimal
+          -- ^ Amount the seller receives for the slice
+      controller pool.venue, pool.vault
+      do
+        assertMsg "TWAP order funding is not prepared" prepared
+        now <- getTime
+        assertMsg "Slice amount is not the amount due" $
+          sliceDue now this == Some amount
+        assertMsg "Slice output is below the floor price" $
+          output >= amount * floorPrice
+        let newSold = sold + amount
+        next <-
+          if newSold < total
+            then Some <$> create this with sold = newSold; lastExecutedAt = Some now
+            else pure None
+        pure Order_ExecuteSlice_Result with
+          next
+          sold = newSold
+          remaining = total - newSold
+
+    choice Order_Cancel : ()
+      controller actor
+      do pure ()
+
+    -- | Stop the remaining schedule and record the venue's reason.
+    choice Order_Reject : Order_Reject_Result
+      with
+        reason : Text
+      controller pool.venue
+      do
+        rejectedAt <- getTime
+        rejectionCid <- create Rejection with
+          orderCid = self
+          actor
+          venue = pool.venue
+          vault = pool.vault
+          reason
+          sold
+          remaining = total - sold
+          rejectedAt
+        pure Order_Reject_Result with rejectionCid
+
+data Order_Reject_Result = Order_Reject_Result
+  with
+    rejectionCid : ContractId Rejection
+  deriving (Eq, Show)
+
+-- | Identify the prepared order and the allocations available for execution.
+data Order_PrepareFunding_Result = Order_PrepareFunding_Result
+  with
+    orderCid : ContractId Order
+      -- ^ Use this successor ID for subsequent choices.
+    funding : PublicOrder.Order_PrepareFunding_Result
+  deriving (Eq, Show)
+
+-- | Record a stopped schedule without changing its funding or settlement.
+template Rejection
+  with
+    orderCid : ContractId Order
+    actor : Party
+    venue : Party
+    vault : Party
+    reason : Text
+    sold : Decimal
+    remaining : Decimal
+    rejectedAt : Time
+  where
+    signatory venue
+    observer actor, vault
+
+data Order_ExecuteSlice_Result = Order_ExecuteSlice_Result
+  with
+    next : Optional (ContractId Order)
+      -- ^ None when the total is sold
+    sold : Decimal
+    remaining : Decimal
+  deriving (Eq, Show)
+
+-- | Calculate the amount available for the next slice.
+-- Return None before funding preparation or when no slice is due.
+-- Each interval adds an equal share of the total.
+-- Permit at most one slice per interval, up to 'maxSlice'.
+sliceDue : Time -> Order -> Optional Decimal
+sliceDue now twap
+  | not twap.prepared = None
+  | now < twap.startAt || now >= twap.endAt = None
+  | optional False (\filled -> intervalOf filled >= intervalOf now) twap.lastExecutedAt = None
+  | amount <= 0.0 = None
+  | otherwise = Some amount
+  where
+    step = convertRelTimeToMicroseconds twap.repeatEvery
+    window = convertRelTimeToMicroseconds $ subTime twap.endAt twap.startAt
+    intervals = (window + step - 1) / step
+    intervalOf time = convertRelTimeToMicroseconds (subTime time twap.startAt) / step
+    started = intervalOf now + 1
+    scheduled =
+      if started >= intervals
+        then twap.total
+        else twap.total * intToDecimal started / intToDecimal intervals
+    amount = min twap.maxSlice (scheduled - twap.sold)
+
+validSchedule : Order -> Bool
+validSchedule twap =
+  twap.total > 0.0
+    && twap.sold >= 0.0
+    && twap.sold < twap.total
+    && twap.maxSlice > 0.0
+    && twap.floorPrice > 0.0
+    && twap.repeatEvery > seconds 0
+    && twap.startAt < twap.endAt
+    && twap.pool.instrument1 /= twap.pool.instrument2
+    && twap.inputInstrument `elem` PublicOrder.poolInstrumentsOf twap.pool
+    && supportedFunding twap.funding
+    && (twap.prepared || (twap.sold == 0.0 && twap.lastExecutedAt == None))
+
+supportedFunding : Funding -> Bool
+supportedFunding = \case
+  FundingTransfersToVault _ -> False
+  funding -> PublicOrder.validFunding funding
+
+-- | Specify the sale amount, price limit, and schedule.
+-- The factory supplies the pool and creates an unprepared order.
+data Spec = Spec
+  with
+    inputInstrument : InstrumentId
+    total : Decimal
+      -- ^ Amount to sell in the window
+    maxSlice : Decimal
+    repeatEvery : RelTime
+      -- ^ At most one slice is executed in each interval.
+    startAt : Time
+      -- ^ Inclusive
+    endAt : Time
+      -- ^ Exclusive
+    floorPrice : Decimal
+      -- ^ Lowest output for each unit sold, after fees
+  deriving (Eq, Show)
+
+-- | Record the seller's schedule and funding sources without moving tokens.
+-- Keep creation separate from funding preparation.
+template Factory
+  with
+    pool : PoolRef
+  where
+    signatory pool.venue, pool.vault
+
+    ensure
+      pool.instrument1 /= pool.instrument2
+
+    -- | Create an unprepared order from the seller's signed inputs.
+    nonconsuming choice Factory_CreateOrder : Factory_CreateOrder_Result
+      with
+        actor : Party
+        spec : Spec
+        funding : Funding
+      controller actor
+      do
+        now <- getTime
+        let order = Order with
+              actor
+              pool
+              inputInstrument = spec.inputInstrument
+              total = spec.total
+              sold = 0.0
+              maxSlice = spec.maxSlice
+              repeatEvery = spec.repeatEvery
+              startAt = spec.startAt
+              endAt = spec.endAt
+              floorPrice = spec.floorPrice
+              lastExecutedAt = None
+              funding
+              prepared = False
+        require "TWAP funding must not transfer directly to the vault" $
+          case funding of
+            FundingTransfersToVault _ -> False
+            FundingStanding -> True
+            FundingAllocations _ -> True
+            FundingHoldings _ -> True
+            FundingTransfersToActor _ -> True
+        require "TWAP funding must name distinct, nonempty sources" $
+          PublicOrder.validFunding funding
+        require "TWAP order input instrument must be a pool instrument" $
+          spec.inputInstrument `elem` PublicOrder.poolInstrumentsOf pool
+        require "TWAP order schedule must be valid" $
+          validSchedule order
+        require "TWAP order must not be expired" $
+          now < spec.endAt
+        PublicOrder.validateFundingSources actor pool funding
+        orderCid <- create order
+        pure Factory_CreateOrder_Result with orderCid
+
+data Factory_CreateOrder_Result = Factory_CreateOrder_Result
+  with
+    orderCid : ContractId Order
+  deriving (Eq, Show)

@@ -10,21 +10,26 @@ module TC.Public.Order.Allocation
   , AllocationCheck(..)
   , checkSettlementInfo
   , checkAllocationSpec
+  , checkAllocationSignatory
   , checkAllocation
   , CreateSettlementAllocationArgs(..)
   , createSettlementAllocation
   , FundSettlementAllocationArgs(..)
-  , fundSettlementAllocation
+  , mergeStandingAllocation
   , PrepareOutcome(..)
   , prepareDebit
   , fundVaultDebit
   , acceptTransferInstruction
+  , checkHoldingV1Signatory
+  , checkHoldingV2Signatory
+  , checkTransferSignatory
+  , requireHoldingV2Instrument
   , validateContext
   , require
   , requireE
   , assertE
   , requireSome
-  ) where
+) where
 
 import DA.Foldable (forA_)
 import DA.Map qualified as DA.Map
@@ -35,6 +40,7 @@ import DA.TextMap qualified as TextMap
 import Splice.Api.Token.AllocationInstructionV2 qualified as AllocationInstructionV2
 import Splice.Api.Token.AllocationV2 qualified as AllocationV2
 import Splice.Api.Token.HoldingV1 (InstrumentId(..))
+import Splice.Api.Token.HoldingV1 qualified as HoldingV1
 import Splice.Api.Token.HoldingV2 qualified as HoldingV2
 import Splice.Api.Token.MetadataV1 (ExtraArgs(..), Metadata(..), emptyMetadata)
 import Splice.Api.Token.TransferInstructionV1 qualified as TransferInstructionV1
@@ -56,6 +62,32 @@ requireSome : Text -> Optional a -> Update a
 requireSome msg = \case
   Some a -> pure a
   None -> fail msg
+
+-- | Require a V1 holding's claimed instrument admin to be a signatory.
+checkHoldingV1Signatory : HoldingV1.Holding -> Either Text ()
+checkHoldingV1Signatory holdingIntf =
+  requireE "Holding contract must be signed by its claimed instrument admin" $
+    (view @HoldingV1.Holding holdingIntf).instrumentId.admin `elem` signatory holdingIntf
+
+-- | Require a V2 holding's claimed instrument admin to be a signatory.
+checkHoldingV2Signatory : HoldingV2.Holding -> Either Text ()
+checkHoldingV2Signatory holdingIntf =
+  requireE "Holding contract must be signed by its claimed instrument admin" $
+    (view @HoldingV2.Holding holdingIntf).instrumentId.admin `elem` signatory holdingIntf
+
+-- | Require an allocation's claimed admin to be a signatory.
+checkAllocationSignatory : AllocationV2.Allocation -> Either Text ()
+checkAllocationSignatory allocIntf =
+  requireE "Allocation contract must be signed by its claimed admin" $
+    (view @AllocationV2.Allocation allocIntf).allocation.admin `elem` signatory allocIntf
+
+-- | Require a transfer instruction's claimed instrument admin to be a signatory.
+checkTransferSignatory : TransferInstructionV1.TransferInstruction -> Either Text ()
+checkTransferSignatory instructionIntf =
+  let admin =
+        (view @TransferInstructionV1.TransferInstruction instructionIntf).transfer.instrumentId.admin
+  in requireE "Transfer instruction must be signed by its claimed instrument admin" $
+       admin `elem` signatory instructionIntf
 
 tcSettlementId : Text
 tcSettlementId = "tc-settlement"
@@ -151,13 +183,46 @@ checkAllocationSpec CheckAllocArgs {..} spec = do
       nextIterationFunding = funding
       instrumentIds
 
+checkAllocationInterface
+  : CheckAllocArgs
+  -> AllocationV2.Allocation
+  -> Either Text AllocationCheck
+checkAllocationInterface args allocIntf = do
+  let allocView = view @AllocationV2.Allocation allocIntf
+  checkSettlementInfo args.venue args.settlementId allocView.settlement
+  checked <- checkAllocationSpec args allocView.allocation
+  checkAllocationSignatory allocIntf
+  pure checked
+
 checkAllocation : CheckAllocArgs -> ContractId AllocationV2.Allocation -> Update (Either Text AllocationCheck)
 checkAllocation args allocCid = do
   allocIntf <- fetch @AllocationV2.Allocation allocCid
-  let allocView = view @AllocationV2.Allocation allocIntf
-  pure $ do
-    checkSettlementInfo args.venue args.settlementId allocView.settlement
-    checkAllocationSpec args allocView.allocation
+  pure $ checkAllocationInterface args allocIntf
+
+requireHoldingV2Instrument
+  : Text
+  -> InstrumentId
+  -> ContractId HoldingV2.Holding
+  -> Update HoldingV2.HoldingView
+requireHoldingV2Instrument role expectedInstrument holdingCid = do
+  holdingIntf <- fetch @HoldingV2.Holding holdingCid
+  let holdingView = view @HoldingV2.Holding holdingIntf
+  require (role <> " holding instrument admin must match the expected instrument admin") $
+    holdingView.instrumentId.admin == expectedInstrument.admin
+  require (role <> " holding instrument must match the expected instrument") $
+    holdingView.instrumentId.id == expectedInstrument.id
+  assertE $ checkHoldingV2Signatory holdingIntf
+  pure holdingView
+
+requireHoldingV2Changes
+  : Text
+  -> InstrumentId
+  -> TextMap [ContractId HoldingV2.Holding]
+  -> Update ()
+requireHoldingV2Changes role expectedInstrument changes =
+  forA_ (concatMap snd (TextMap.toList changes)) \holdingCid -> do
+    _ <- requireHoldingV2Instrument role expectedInstrument holdingCid
+    pure ()
 
 data CreateSettlementAllocationArgs = CreateSettlementAllocationArgs
   with
@@ -193,18 +258,16 @@ createSettlementAllocation args = do
     Some amount -> do
       require "Initial funding must be positive" $ amount > 0.0
       pure $ TextMap.singleton args.instrument.id amount
+  forA_ args.inputHoldingCids \holdingCid -> do
+    _ <- requireHoldingV2Instrument "Allocation input" args.instrument holdingCid
+    pure ()
   factoryView <- exercise args.allocationFactoryCid $
     AllocationInstructionV2.AllocationFactory_PublicFetch with actors = [args.allocationActor]
   require "Allocation factory admin must match instrument admin" $
     factoryView.admin == args.instrument.admin
   let
-    settlementId = tcSettlementId
-    settlement = AllocationV2.SettlementInfo
-      with
-        executors = [args.venue]
-        id = settlementId
-        cid = None
-        meta = emptyMetadata
+    settlement = tcSettlementInfo args.venue
+    settlementId = settlement.id
     allocation = AllocationV2.AllocationSpecification
       with
         admin = args.instrument.admin
@@ -244,6 +307,7 @@ createSettlementAllocation args = do
       fail "Pending V2 allocation instructions are not supported"
     AllocationInstructionV2.AllocationInstructionResult_Failed {} ->
       fail "V2 allocation creation failed"
+  requireHoldingV2Changes "Allocation change" args.instrument result.authorizerChangeCids
   pure (checkedResult, result.authorizerChangeCids)
 
 data FundSettlementAllocationArgs = FundSettlementAllocationArgs
@@ -267,26 +331,24 @@ data FundSettlementAllocationArgs = FundSettlementAllocationArgs
 -- Locks the holdings into a source allocation, then merges the source
 -- into the target with one settlement call. Returns the surviving target
 -- allocation ID so callers can follow allocation successors.
-fundSettlementAllocation
+mergeIntoStandingAllocation
   : FundSettlementAllocationArgs
   -> Update (ContractId AllocationV2.Allocation, TextMap [ContractId HoldingV2.Holding])
-fundSettlementAllocation args = do
+mergeIntoStandingAllocation args = do
   require "Additional funding must be positive" $ args.additionalFunding > 0.0
+  require "Instrument must be one of the authorized instruments" $
+    args.instrument `elem` args.instruments
   target <- fetch @AllocationV2.Allocation args.allocationCid
-  let targetView = view @AllocationV2.Allocation target
-      checkArgs = CheckAllocArgs with
+  let checkArgs = CheckAllocArgs with
         venue = args.venue
         settlementId = tcSettlementId
         ammId = args.ammId
         authorizerOwner = args.allocationActor
         instrumentOpt = Some args.instrument
         poolInstruments = args.instruments
-  _ <- assertE $ checkSettlementInfo args.venue tcSettlementId targetView.settlement
-  checkedTarget <- assertE $ checkAllocationSpec checkArgs targetView.allocation
+  checkedTarget <- assertE $ checkAllocationInterface checkArgs target
   require "Target allocation must use the funding account" $
     checkedTarget.authorizer == args.userAccount
-  let currentFunding = fromOptional 0.0 $
-        TextMap.lookup args.instrument.id checkedTarget.nextIterationFunding
   settlementFactory <- exercise args.settlementFactoryCid $
     AllocationV2.SettlementFactory_PublicFetch with actors = [args.allocationActor]
   require "Settlement factory admin must match the instrument admin" $
@@ -303,37 +365,102 @@ fundSettlementAllocation args = do
       inputHoldingCids = args.inputHoldingCids
       allocationFactoryCid = args.allocationFactoryCid
       extraArgs = args.allocationExtraArgs
-  let
-    legId = "top-up-leg"
-    legSide side = AllocationV2.TransferLegSide with
-      transferLegId = legId
-      side
-      otherside = args.userAccount
-      amount = args.additionalFunding
-      instrumentId = args.instrument.id
-      meta = emptyMetadata
-    transferLeg = AllocationV2.TransferLeg with
-      transferLegId = legId
-      sender = args.userAccount
-      receiver = args.userAccount
-      amount = args.additionalFunding
-      instrumentId = args.instrument.id
-      meta = emptyMetadata
-    finalizedSource = AllocationV2.FinalizedAllocation with
-      allocationCid = sourceCid
-      extraTransferLegSides = [legSide AllocationV2.SenderSide]
-      nextIterationFunding = None
-    finalizedTarget = AllocationV2.FinalizedAllocation with
-      allocationCid = args.allocationCid
-      extraTransferLegSides = [legSide AllocationV2.ReceiverSide]
-      nextIterationFunding =
-        Some $ TextMap.fromList [(args.instrument.id, currentFunding + args.additionalFunding)]
-  result <- exercise args.settlementFactoryCid AllocationV2.SettlementFactory_SettleBatch with
-    settlement = targetView.settlement
-    transferLegs = [transferLeg]
-    allocations = [finalizedTarget, finalizedSource]
-    actors = targetView.settlement.executors
-    extraArgs = args.settlementExtraArgs
+
+  (targetSuccessor, settledChangeCids) <- mergeStandingAllocation
+    args.venue args.ammId args.allocationActor args.instrument
+    args.additionalFunding sourceCid args.allocationCid
+    args.settlementFactoryCid args.settlementExtraArgs
+  pure (targetSuccessor, joinHoldingMaps [changeCids, settledChangeCids])
+
+-- | Move the funding of one allocation into another allocation of the same
+-- owner, pool and instrument. The merge consumes the source. It returns the
+-- target's checked successor and the holdings that the settlement returned.
+--
+-- SECURITY: The settlement factory runs with the authority of the venue,
+-- its only actor. Only the venue may select the factory.
+mergeStandingAllocation
+  : Party
+  -- ^ The only settlement executor of both allocations
+  -> Text
+  -- ^ Pool that both allocations serve
+  -> Party
+  -- ^ Owner of both allocations
+  -> InstrumentId
+  -> Decimal
+  -- ^ Funding to move. The source must hold exactly this amount.
+  -> ContractId AllocationV2.Allocation
+  -- ^ Source
+  -> ContractId AllocationV2.Allocation
+  -- ^ Target
+  -> ContractId AllocationV2.SettlementFactory
+  -> ExtraArgs
+  -> Update (ContractId AllocationV2.Allocation, TextMap [ContractId HoldingV2.Holding])
+mergeStandingAllocation venue ammId owner instrument amount sourceCid targetCid settlementFactoryCid settlementExtraArgs = do
+  require "Funding to merge must be positive" $ amount > 0.0
+  require "Source and target allocations must differ" $ sourceCid /= targetCid
+
+  let checkArgs : CheckAllocArgs
+      checkArgs = CheckAllocArgs with
+        venue
+        settlementId = tcSettlementId
+        ammId
+        authorizerOwner = owner
+        instrumentOpt = Some instrument
+        poolInstruments = [instrument]
+
+      fundingOf : AllocationCheck -> Decimal
+      fundingOf check = fromOptional 0.0 $ TextMap.lookup instrument.id check.nextIterationFunding
+
+  targetCheck <- assertE =<< checkAllocation checkArgs targetCid
+  sourceCheck <- assertE =<< checkAllocation checkArgs sourceCid
+
+  let account : HoldingV2.Account
+      account = targetCheck.authorizer
+
+      mergedFunding : Decimal
+      mergedFunding = fundingOf targetCheck + amount
+
+      legId : Text
+      legId = "top-up-leg"
+
+      legSide : AllocationV2.TransferSide -> AllocationV2.TransferLegSide
+      legSide side = AllocationV2.TransferLegSide with
+        transferLegId = legId
+        side
+        otherside = account
+        amount
+        instrumentId = instrument.id
+        meta = emptyMetadata
+
+      transferLeg : AllocationV2.TransferLeg
+      transferLeg = AllocationV2.TransferLeg with
+        transferLegId = legId
+        sender = account
+        receiver = account
+        amount
+        instrumentId = instrument.id
+        meta = emptyMetadata
+
+      finalizedSource : AllocationV2.FinalizedAllocation
+      finalizedSource = AllocationV2.FinalizedAllocation with
+        allocationCid = sourceCid
+        extraTransferLegSides = [legSide AllocationV2.SenderSide]
+        nextIterationFunding = None
+
+      finalizedTarget : AllocationV2.FinalizedAllocation
+      finalizedTarget = AllocationV2.FinalizedAllocation with
+        allocationCid = targetCid
+        extraTransferLegSides = [legSide AllocationV2.ReceiverSide]
+        nextIterationFunding = Some $ TextMap.singleton instrument.id mergedFunding
+
+  require "Source and target allocations must use one account" $
+    sourceCheck.authorizer == account
+  require "Source allocation must hold exactly the funding to merge" $
+    fundingOf sourceCheck == amount
+
+  result <- settleBatchAsVenue venue settlementFactoryCid (tcSettlementInfo venue)
+    [transferLeg] [finalizedTarget, finalizedSource] settlementExtraArgs
+
   -- Results follow the input order: the surviving target first, the
   -- drained source second.
   targetSuccessor <- case result.allocationSettleResults of
@@ -345,19 +472,36 @@ fundSettlementAllocation args = do
         AllocationV2.AllocationResult_Settled (Some cid) -> pure cid
         output -> fail $ "Expected the funded allocation to settle, but got " <> show output
     _ -> fail "Settlement must return one result per selected allocation"
+
   checkedSuccessor <- assertE =<< checkAllocation checkArgs targetSuccessor
   require "Funded allocation must retain the authorizer account" $
-    checkedSuccessor.authorizer == args.userAccount
+    checkedSuccessor.authorizer == account
   require "Funded allocation must contain the increased funding" $
-    checkedSuccessor.nextIterationFunding ==
-      TextMap.singleton args.instrument.id (currentFunding + args.additionalFunding)
-  let changes = foldl
-        (\acc (instrument, cids) -> TextMap.insert instrument
-          (fromOptional [] (TextMap.lookup instrument acc) <> cids) acc)
-        changeCids
-        (concatMap (\settled -> TextMap.toList settled.authorizerHoldingCids)
-          result.allocationSettleResults)
-  pure (targetSuccessor, changes)
+    checkedSuccessor.nextIterationFunding == TextMap.singleton instrument.id mergedFunding
+  forA_ result.allocationSettleResults \settled ->
+    requireHoldingV2Changes "Settlement change" instrument settled.authorizerHoldingCids
+
+  pure
+    ( targetSuccessor
+    , joinHoldingMaps $ (.authorizerHoldingCids) <$> result.allocationSettleResults
+    )
+
+-- | The settlement of every Tradecraft allocation. It is the only value
+-- that 'checkSettlementInfo' accepts for this venue.
+tcSettlementInfo : Party -> AllocationV2.SettlementInfo
+tcSettlementInfo venue = AllocationV2.SettlementInfo with
+  executors = [venue]
+  id = tcSettlementId
+  cid = None
+  meta = emptyMetadata
+
+-- | Join holding maps. Lists under the same instrument ID are concatenated.
+--
+-- Example:
+--   joinHoldingMaps [fromList [("USDC", [a])], fromList [("USDC", [b]), ("CC", [c])]]
+--   => fromList [("CC", [c]), ("USDC", [a, b])]
+joinHoldingMaps : [TextMap [ContractId HoldingV2.Holding]] -> TextMap [ContractId HoldingV2.Holding]
+joinHoldingMaps = TextMap.fromListWithR (<>) . concatMap TextMap.toList
 
 data PrepareOutcome = PrepareOutcome
   with
@@ -416,21 +560,27 @@ acceptTransferInstruction
 acceptTransferInstruction actor ctx instructionCid = do
   extraArgs <- requireSome "Context must supply accept arguments for the transfer instruction" $
     DA.Map.lookup instructionCid ctx.transferAcceptExtraArgs
-  instructionView <- view <$> fetch instructionCid
+  instructionIntf <- fetch instructionCid
+  let instructionView = view @TransferInstructionV1.TransferInstruction instructionIntf
   require "Transfer instruction receiver must be the order actor" $
     instructionView.transfer.receiver == actor
   require "Transfer instrument must match the preparation context" $
     instructionView.transfer.instrumentId == ctx.instrument
+  assertE $ checkTransferSignatory instructionIntf
   require "Transfer must await receiver acceptance" $
     instructionView.status == TransferInstructionV1.TransferPendingReceiverAcceptance
   result <- exercise instructionCid TransferInstructionV1.TransferInstruction_Accept with
     extraArgs
   case result.output of
-    TransferInstructionV1.TransferInstructionResult_Completed { receiverHoldingCids } ->
+    TransferInstructionV1.TransferInstructionResult_Completed { receiverHoldingCids } -> do
       -- The token implementation's holding template implements both the
       -- V1 and the V2 holding interface. The contract ID is opaque, so the
       -- V1 interface ID names the same contract as a V2 interface ID.
-      pure $ map coerceContractId receiverHoldingCids
+      let holdingCids = map coerceContractId receiverHoldingCids
+      forA_ holdingCids \holdingCid -> do
+        _ <- requireHoldingV2Instrument "Accepted transfer" ctx.instrument holdingCid
+        pure ()
+      pure holdingCids
     _ -> fail "Expected the transfer instruction to complete on accept"
 
 -- | Fund one planned debit into the actor's selected allocation.
@@ -460,7 +610,7 @@ prepareDebit venue actor ammId poolInstruments ctx amount inputHoldingCids = do
   validateContext venue actor ammId poolInstruments ctx
   case ctx.targetAllocationCid of
     Some allocationCid -> do
-      (successorCid, changeCids) <- fundSettlementAllocation $
+      (successorCid, changeCids) <- mergeIntoStandingAllocation $
         FundSettlementAllocationArgs with
           ammId
           instruments = poolInstruments
@@ -527,13 +677,15 @@ fundVaultDebit venue actor vault ammId poolInstruments ctx refundCtxM amount off
   require "Context must supply accept arguments for each selected offer" $
     all (`DA.Map.member` ctx.transferAcceptExtraArgs) offers
   offerViews <- forA offers \offerCid -> do
-    offerView <- view <$> fetch @TransferInstructionV1.TransferInstruction offerCid
+    offerIntf <- fetch @TransferInstructionV1.TransferInstruction offerCid
+    let offerView = view @TransferInstructionV1.TransferInstruction offerIntf
     require "Direct funding offer sender must be the order actor" $
       offerView.transfer.sender == actor
     require "Direct funding offer receiver must be the pool vault" $
       offerView.transfer.receiver == vault
     require "Direct funding offer instrument must match the debit" $
       offerView.transfer.instrumentId == ctx.instrument
+    assertE $ checkTransferSignatory offerIntf
     require "Direct funding offer amount must be positive" $
       offerView.transfer.amount > 0.0
     require "Direct funding offer must await receiver acceptance" $
@@ -576,7 +728,7 @@ fundVaultDebit venue actor vault ammId poolInstruments ctx refundCtxM amount off
         allocationCid
         changeHoldingCids = []
     Some targetCid | surplus == 0.0 -> do
-      (successorCid, changeCids) <- fundSettlementAllocation $
+      (successorCid, changeCids) <- mergeIntoStandingAllocation $
         FundSettlementAllocationArgs with
           ammId
           instruments = poolInstruments
@@ -669,6 +821,7 @@ fundVaultDebitWithRefund
         amount = legAmount
         instrumentId = ctx.instrument.id
         meta = emptyMetadata
+  _ <- assertE $ checkAllocationInterface vaultCheckArgs sourceContract
   settlementFactory <- exercise ctx.settlementFactoryCid $
     AllocationV2.SettlementFactory_PublicFetch with actors = [vault]
   require "Settlement factory admin must match the instrument admin" $
@@ -714,12 +867,8 @@ fundVaultDebitWithRefund
               nextIterationFunding = None
           ]
         )
-  result <- exercise ctx.settlementFactoryCid AllocationV2.SettlementFactory_SettleBatch with
-    settlement = sourceView.settlement
-    transferLegs = legs
-    allocations
-    actors = sourceView.settlement.executors
-    extraArgs = ctx.settlementExtraArgs
+  result <- settleBatchAsVenue venue ctx.settlementFactoryCid sourceView.settlement
+    legs allocations ctx.settlementExtraArgs
   (survivorResult, refundResult) <- case targetM of
     Some _ -> case result.allocationSettleResults of
       [targetResult, refundResult, sourceResult] -> do
@@ -776,13 +925,37 @@ verifyRefundHoldings account instrument expected refundResult = do
   expectDrainedAllocation "refund" refundResult
   let holdingCids = concatMap snd (TextMap.toList refundResult.authorizerHoldingCids)
   holdings <- forA holdingCids \holdingCid -> do
-    holding <- view <$> fetch @HoldingV2.Holding holdingCid
+    holdingIntf <- fetch @HoldingV2.Holding holdingCid
+    let holding = view @HoldingV2.Holding holdingIntf
     require "Refund holding must use the actor refund account" $ holding.account == account
     require "Refund holding must hold the debit instrument" $
       holding.instrumentId.admin == instrument.admin && holding.instrumentId.id == instrument.id
+    assertE $ checkHoldingV2Signatory holdingIntf
     require "Refund holding must be unlocked" $ isNone holding.lock
     require "Refund holding must be positive" $ holding.amount > 0.0
     pure holding
   require "Refund must return exactly the offered surplus to the actor" $
     sum (map (.amount) holdings) == expected
   pure holdingCids
+
+-- | Settle a batch with the venue as the only actor.
+--
+-- SECURITY: The settlement factory runs with the venue's authority. Only
+-- the venue may select the factory.
+settleBatchAsVenue
+  : Party
+  -> ContractId AllocationV2.SettlementFactory
+  -> AllocationV2.SettlementInfo
+  -> [AllocationV2.TransferLeg]
+  -> [AllocationV2.FinalizedAllocation]
+  -> ExtraArgs
+  -> Update AllocationV2.SettlementFactory_SettleBatchResult
+settleBatchAsVenue venue settlementFactoryCid settlement transferLegs allocations extraArgs = do
+  require "Settlement executors must be exactly [venue]" $
+    settlement.executors == [venue]
+  exercise settlementFactoryCid AllocationV2.SettlementFactory_SettleBatch with
+    settlement
+    transferLegs
+    allocations
+    actors = [venue]
+    extraArgs

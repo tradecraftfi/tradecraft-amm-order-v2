@@ -25,6 +25,7 @@ import Splice.TokenStandard.Utils qualified as TokenStandard
 import TC.Public.Order.Allocation
   ( CheckAllocArgs(..)
   , checkAllocation
+  , requireHoldingV2Instrument
   , tcSettlementId
   )
 
@@ -75,13 +76,16 @@ template WithdrawalRequest
           case result.output of
             AllocationV2.AllocationResult_Cancelled -> pure ()
             output -> fail $ "Expected the withdrawal allocation to cancel, but got " <> show output
+        releasedHoldingCids <- concat <$> forA cancelResults \result -> do
+          let holdingCids = fromOptional [] $
+                TextMap.lookup instrument.id result.authorizerHoldingCids
+          forA holdingCids \holdingCid -> do
+            _ <- requireHoldingV2Instrument "Withdrawal released" instrument holdingCid
+            pure holdingCid
         pure WithdrawalRequest_Fulfill_Result with
           withdrawnTotal = availableTotal
           allocationCids = map fst allocations
-          releasedHoldingCids = concat
-            [ fromOptional [] $ TextMap.lookup instrument.id result.authorizerHoldingCids
-            | result <- cancelResults
-            ]
+          releasedHoldingCids
 
 -- | Validate that an allocation is the actor's committed settlement
 -- allocation for the request's pool and instrument, and return the
