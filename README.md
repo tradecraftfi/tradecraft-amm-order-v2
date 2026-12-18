@@ -2,7 +2,7 @@
 
 **Swapping and providing liquidity on Tradecraft V7 pools.**
 
-A developer's reference for wallet providers and other partners that send orders to Tradecraft V7 pools. This guide is version 1.1.0 and is for the `tradecraft-amm-order-v2` package, version 2.2.0. For questions, contact us by email at [info@tradecraft.fi](mailto:info@tradecraft.fi).
+A developer's reference for wallet providers and other partners that send orders to Tradecraft V7 pools. This guide is version 1.1.1 and is for the `tradecraft-amm-order-v2` package, version 2.2.0. For questions, contact us by email at [info@tradecraft.fi](mailto:info@tradecraft.fi).
 
 ---
 
@@ -586,7 +586,7 @@ data PositionSnapshot = PositionSnapshot
 
 ### 9.2 Withdraw
 
-`OpWithdraw range liquidity` removes `liquidity` from the position and pays the principal to the actor's allocations.
+`OpWithdraw range liquidity` removes `liquidity` from the position and pays the principal to the actor's wallet (see below).
 
 - `maxDebits` must be empty, and the funding must be `FundingStanding`.
 - Use `minOutputs` for slippage protection.
@@ -594,14 +594,14 @@ data PositionSnapshot = PositionSnapshot
 
 ### 9.3 Collect
 
-`OpCollect range cap1 cap2` pays the position's owed fees to the actor's allocations. The amounts are rounded down to ten decimal places and limited by the pool reserve and the optional caps.
+`OpCollect range cap1 cap2` pays the position's owed fees to the actor's wallet (see below). The amounts are rounded down to ten decimal places and limited by the pool reserve and the optional caps.
 
 - `maxDebits` must be empty, and the funding must be `FundingStanding`.
 - A collect order pays only the owed amounts that the position already records. A deposit or a withdrawal moves the earned fees into the owed amounts. To include the fees earned since the position last changed, send a zero-liquidity withdrawal (fee refresh) before the collect order. The venue executes orders oldest first, so create the fee refresh first.
 
 A withdrawal does not pay the earned fees. To receive the fees, send a collect order.
 
-Withdrawal and collection orders debit nothing, so they need no allocation in advance. Their outputs settle into the actor's allocations for the pool instruments (section 10). If the actor has no allocation for an instrument, execution creates one. To move the funds to the wallet, use a `WithdrawalRequest` (section 12).
+Withdrawal and collection orders debit nothing, so they need no allocation in advance. Their outputs go to the actor's wallet as unlocked holdings, in the transaction that executes the order, unless the venue settles them into one of the actor's allocations. The venue decides this at execution. The outputs do not arrive as transfer offers, and no transfer pre-approval is necessary.
 
 ### 9.4 Recovery receipts
 
@@ -651,7 +651,7 @@ A standing allocation holds the actor's tokens for repeated settlement by the ve
 - A swap or deposit funded with `FundingStanding` or `FundingAllocations` (section 11) needs a funded standing allocation, in advance, for each instrument that it debits.
 - A recovery destination needs one for each instrument that the recovery moves (section 9.4).
 
-Withdrawal and collection outputs, and the outputs of swaps funded with transfer offers, settle into the actor's allocations. Execution creates a missing one. Orders funded with holdings or transfer offers do not need an allocation in advance.
+The outputs of swaps funded with transfer offers settle into the actor's allocations. Execution creates a missing one. Orders funded with holdings or transfer offers, and withdrawal and collection orders, do not need an allocation in advance.
 
 ### 10.1 The allocation shape
 
