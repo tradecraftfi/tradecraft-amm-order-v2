@@ -2,7 +2,7 @@
 
 **Swapping and providing liquidity on Tradecraft V7 pools.**
 
-A developer's reference for wallet providers and other partners that send orders to Tradecraft V7 pools. This guide is version 1.1.0 and is for the `tradecraft-amm-order-v2` package, version 2.2.0. For questions, contact us by email at [info@tradecraft.fi](mailto:info@tradecraft.fi).
+A developer's reference for wallet providers and other partners that send orders to Tradecraft V7 pools. This guide is version 1.1.1 and is for the `tradecraft-amm-order-v2` package, version 2.2.0. For questions, contact us by email at [info@tradecraft.fi](mailto:info@tradecraft.fi).
 
 ---
 
@@ -394,6 +394,30 @@ Cancellation does not release allocation funds.
 Prepared funds are not reserved for the schedule.
 Another order can use them before a slice executes.
 
+### 5.2 The order fee
+
+A pool can charge a fixed order fee. The pool sets one amount for each of its two instruments, and an amount can be zero. The `orderFee` field of `GET /v7/pools` shows the amounts. A `null` value means that the pool has no order fee.
+
+An order pays the fee of each instrument that it moves:
+
+| Order | Fee effect | What to set |
+|---|---|---|
+| Swap | The fee of the input instrument is added to the debit. The output does not change. | Add the fee to `maxDebits`. |
+| Deposit | The fee of each debited instrument is added to that debit. | Add the fee to each value in `maxDebits`. |
+| Withdrawal or collection | The fee of each paid instrument is taken from that payment. | Subtract the fee from each value in `minOutputs`. |
+| TWAP | Each slice pays the fee of the input instrument in addition to the slice amount. | Keep funds for the fees in the input allocation, in addition to `total`. |
+
+- **`maxDebits` must include the fee.** If it does not, the order completes as rejected.
+- The funding of the order must cover the debit and the fee.
+- A withdrawal or a collection completes as rejected if a payment is not larger than its fee.
+- Rejected, cancelled, and expired orders pay no order fee. A fee refresh (section 9.2) moves no tokens, so it pays no order fee.
+- In the `Result`, `actualInputs` includes the fee, and `actualOutputs` is the amount after the fee.
+- The venue can change the order fee. The pool charges the fee that is set when it executes the order.
+
+The quotes give the fee. In the swap quote, `orderFee` is the fee and `debit` includes it. In the deposit quote, `orderFee1` and `orderFee2` are the fees, and the amounts do not include them.
+
+A pool has an order fee or an operator fee in one designated instrument (section 6), but not both.
+
 ## 6. Swap orders
 
 ```haskell
@@ -441,6 +465,8 @@ An order whose limit is on the wrong side of the current price completes as reje
 | Exact output in the designated instrument | The stated amount is the net amount. The pool calculates the gross amount. |
 
 Rejected orders and orders with no fill pay no fee.
+
+**Order fee.** A pool can also charge a fixed fee for each order. If the pool has an order fee, add the fee of the input instrument to `maxDebits`. For `SwapExactInput i a`, `maxDebits` is then `{i: a + fee}`. See section 5.2.
 
 ## 7. Immediate mode: funding from the wallet
 
@@ -583,25 +609,26 @@ data PositionSnapshot = PositionSnapshot
 - The pool rejects a deposit that makes the position's total liquidity too large for its tick range. This limit keeps every amount of the range within the pool's numeric bounds, so that a full withdrawal stays possible.
 - A deposit can use any funding type that the pool accepts (sections 7 and 11). With holdings or transfer offers, list the sources for both instruments in the one funding list. The venue takes each instrument's debit from the sources of that instrument.
 - `GET /v7/deposit/quote/{token1}/{token2}` gives aligned ticks, the liquidity, and the amounts. The amounts are rounded up, as the pool debits them.
+- If the pool has an order fee, add it to each value in `maxDebits` (section 5.2).
 
 ### 9.2 Withdraw
 
-`OpWithdraw range liquidity` removes `liquidity` from the position and pays the principal to the actor's allocations.
+`OpWithdraw range liquidity` removes `liquidity` from the position and pays the principal to the actor's wallet (see below).
 
 - `maxDebits` must be empty, and the funding must be `FundingStanding`.
-- Use `minOutputs` for slippage protection.
+- Use `minOutputs` for slippage protection. If the pool has an order fee, subtract it from each value (section 5.2).
 - A `liquidity` of zero is a fee refresh: it moves the earned fees into the position's owed amounts and pays nothing.
 
 ### 9.3 Collect
 
-`OpCollect range cap1 cap2` pays the position's owed fees to the actor's allocations. The amounts are rounded down to ten decimal places and limited by the pool reserve and the optional caps.
+`OpCollect range cap1 cap2` pays the position's owed fees to the actor's wallet (see below). The amounts are rounded down to ten decimal places and limited by the pool reserve and the optional caps.
 
 - `maxDebits` must be empty, and the funding must be `FundingStanding`.
 - A collect order pays only the owed amounts that the position already records. A deposit or a withdrawal moves the earned fees into the owed amounts. To include the fees earned since the position last changed, send a zero-liquidity withdrawal (fee refresh) before the collect order. The venue executes orders oldest first, so create the fee refresh first.
 
 A withdrawal does not pay the earned fees. To receive the fees, send a collect order.
 
-Withdrawal and collection orders debit nothing, so they need no allocation in advance. Their outputs settle into the actor's allocations for the pool instruments (section 10). If the actor has no allocation for an instrument, execution creates one. To move the funds to the wallet, use a `WithdrawalRequest` (section 12).
+Withdrawal and collection orders debit nothing, so they need no allocation in advance. Their outputs go to the actor's wallet as unlocked holdings, in the transaction that executes the order, unless the venue settles them into one of the actor's allocations. The venue decides this at execution. The outputs do not arrive as transfer offers, and no transfer pre-approval is necessary.
 
 ### 9.4 Recovery receipts
 
@@ -651,7 +678,7 @@ A standing allocation holds the actor's tokens for repeated settlement by the ve
 - A swap or deposit funded with `FundingStanding` or `FundingAllocations` (section 11) needs a funded standing allocation, in advance, for each instrument that it debits.
 - A recovery destination needs one for each instrument that the recovery moves (section 9.4).
 
-Withdrawal and collection outputs, and the outputs of swaps funded with transfer offers, settle into the actor's allocations. Execution creates a missing one. Orders funded with holdings or transfer offers do not need an allocation in advance.
+The outputs of swaps funded with transfer offers settle into the actor's allocations. Execution creates a missing one. Orders funded with holdings or transfer offers, and withdrawal and collection orders, do not need an allocation in advance.
 
 ### 10.1 The allocation shape
 
